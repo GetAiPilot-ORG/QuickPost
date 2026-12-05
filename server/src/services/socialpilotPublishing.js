@@ -291,6 +291,103 @@ export async function publishToSocialpilot(input, options = {}) {
   }
 }
 
+export async function attachInstagramMetadataToSocialpilotPost(
+  userId,
+  publicationKey,
+  { instagramMediaId, instagramUrl, supabase } = {}
+) {
+  if (!userId || !publicationKey || !instagramMediaId) return;
+  try {
+    const db = supabase || (await import('./supabase.js')).default;
+    const hash = crypto.createHash('sha256').update(`${userId}:${publicationKey}`).digest('hex').slice(0, 32);
+    const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20)}`;
+    const { data: row, error } = await db
+      .from('posts')
+      .select('id, niche_tags')
+      .eq('id', id)
+      .maybeSingle();
+    if (error || !row) return;
+
+    const tags = Array.isArray(row.niche_tags) ? [...row.niche_tags] : [];
+    const mediaTag = `ig_media_id:${instagramMediaId}`;
+    if (!tags.includes(mediaTag)) tags.push(mediaTag);
+    if (instagramUrl) {
+      const cleanUrl = String(instagramUrl).replace(/\/+$/, '');
+      const urlTag = `ig_permalink:${cleanUrl}`;
+      if (!tags.includes(urlTag)) tags.push(urlTag);
+    }
+    await db.from('posts').update({ niche_tags: tags }).eq('id', id);
+  } catch (err) {
+    console.warn('[SOCIALPILOT] Failed to attach Instagram metadata to Trends post:', err?.message);
+  }
+}
+
+export async function deleteSocialpilotPostsForBroadcasts(userId, broadcasts = [], options = {}) {
+  if (!Array.isArray(broadcasts) || broadcasts.length === 0) return [];
+  try {
+    const db = options.supabase || (await import('./supabase.js')).default;
+    const postIds = new Set();
+    const publicationKeys = new Set();
+    const igMediaIds = new Set();
+    const mediaUrls = new Set();
+
+    for (const b of broadcasts) {
+      if (!b) continue;
+      const spId = b.platform_data?.results?.socialpilot?.postId || b.platform_data?.socialpilot?.postId;
+      if (spId) postIds.add(String(spId));
+
+      const pubKey = b.platform_data?.sourceJobId || b.platform_data?.source_job_id || b.id;
+      if (pubKey) {
+        publicationKeys.add(String(pubKey));
+        if (userId) {
+          const hash = crypto.createHash('sha256').update(`${userId}:${pubKey}`).digest('hex').slice(0, 32);
+          postIds.add(`${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20)}`);
+        }
+      }
+
+      if (b.instagram_post_id) igMediaIds.add(String(b.instagram_post_id));
+      if (b.media_url) mediaUrls.add(String(b.media_url));
+      if (Array.isArray(b.media_urls)) {
+        b.media_urls.forEach((u) => { if (u) mediaUrls.add(String(u)); });
+      }
+    }
+
+    const { data: candidates, error } = await db
+      .from('posts')
+      .select('id, publication_key, media_urls, niche_tags')
+      .eq('source_platform', 'socialpilot')
+      .order('published_at', { ascending: false })
+      .limit(200);
+    if (error || !candidates?.length) return [];
+
+    const matchedIds = [];
+    for (const row of candidates) {
+      const tags = Array.isArray(row.niche_tags) ? row.niche_tags : [];
+      const rowAuthor = tags.find((t) => typeof t === 'string' && t.startsWith('author:'))?.slice('author:'.length);
+      if (userId && rowAuthor && rowAuthor !== String(userId)) continue;
+
+      const rowIgTag = tags.find((t) => typeof t === 'string' && t.startsWith('ig_media_id:'))?.slice('ig_media_id:'.length);
+      const rowMedia = Array.isArray(row.media_urls) ? row.media_urls.map(String) : [];
+
+      const isMatch =
+        postIds.has(String(row.id)) ||
+        (row.publication_key && publicationKeys.has(String(row.publication_key))) ||
+        (rowIgTag && igMediaIds.has(String(rowIgTag))) ||
+        (rowMedia.length > 0 && rowMedia.some((u) => mediaUrls.has(u)));
+
+      if (isMatch) matchedIds.push(row.id);
+    }
+
+    if (matchedIds.length > 0) {
+      await db.from('posts').delete().in('id', matchedIds);
+    }
+    return matchedIds;
+  } catch (err) {
+    console.warn('[SOCIALPILOT] Failed to delete Trends post for broadcast:', err?.message);
+    return [];
+  }
+}
+
 export function communityFeedPost(row) {
   const platformTag = (row.niche_tags || []).find((t) => typeof t === 'string' && t.startsWith('platform:'));
   const targetPlatform = platformTag

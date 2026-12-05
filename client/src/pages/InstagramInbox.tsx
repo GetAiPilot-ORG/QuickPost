@@ -31,9 +31,13 @@ export default function InstagramInbox() {
     setRefreshKey((prev) => prev + 1);
   };
 
-  // Auto-select first conversation if none selected
+  // Auto-select first conversation if none selected or active thread was from a disconnected account
   useEffect(() => {
-    if (!selectedId && conversations.length > 0) {
+    if (conversations.length === 0) {
+      if (selectedId) setSelectedId(undefined);
+      return;
+    }
+    if (!selectedId || !conversations.some((conversation) => conversation.id === selectedId)) {
       setSelectedId(conversations[0].id);
     }
   }, [conversations, selectedId]);

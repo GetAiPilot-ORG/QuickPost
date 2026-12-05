@@ -1,4 +1,8 @@
-import { publishToSocialpilot, resolveSocialProfile } from "./socialpilotPublishing.js";
+import {
+  attachInstagramMetadataToSocialpilotPost,
+  publishToSocialpilot,
+  resolveSocialProfile,
+} from "./socialpilotPublishing.js";
 import fs from 'fs';
 import { getTokensForUser } from './supabase.js';
 import { postToInstagram, postImageToInstagram, postCarouselToInstagram, postStoryToInstagram } from './instagram.js';
@@ -59,23 +63,27 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
 
     const results = { mediaUrl: primaryMediaUrl, mediaUrls: mediaUrls };
     let platformPromises = [];
-    // Always publish user upload to community feed / posts table
-    const socialProfile = resolveSocialProfile(channels, tokens);
-    const autoCover = coverImageUrl || (isVideo && typeof mediaUrls?.[0] === 'string' ? mediaUrls[0].replace(/\.[^/.]+$/, '.jpg') : null);
-    platformPromises.push(
-      publishToSocialpilot({
-        userId,
-        publicationKey: platData?.sourceJobId || platData?.source_job_id || broadcastId,
-        caption,
-        mediaUrls,
-        mediaType,
-        thumbnailUrl: autoCover,
-        channels,
-        targetUsername: socialProfile.targetUsername,
-        targetPlatform: socialProfile.targetPlatform,
-        targetAvatarUrl: socialProfile.avatarUrl,
-      }).then(result => ({ platform: 'socialpilot', result }))
-    );
+    // Publish to SocialPilot Trend Feed only when user opted in
+    const shouldPublishSocialpilot =
+      channels.includes('socialpilot') || platData?.socialpilot?.enabled === true;
+    if (shouldPublishSocialpilot) {
+      const socialProfile = resolveSocialProfile(channels, tokens);
+      const autoCover = coverImageUrl || (isVideo && typeof mediaUrls?.[0] === 'string' ? mediaUrls[0].replace(/\.[^/.]+$/, '.jpg') : null);
+      platformPromises.push(
+        publishToSocialpilot({
+          userId,
+          publicationKey: platData?.sourceJobId || platData?.source_job_id || broadcastId,
+          caption,
+          mediaUrls,
+          mediaType,
+          thumbnailUrl: autoCover,
+          channels,
+          targetUsername: socialProfile.targetUsername,
+          targetPlatform: socialProfile.targetPlatform,
+          targetAvatarUrl: socialProfile.avatarUrl,
+        }).then(result => ({ platform: 'socialpilot', result }))
+      );
+    }
 
 
     for (const account of resolveSocialPublishChannels('pinterest', channels, tokens.pinterestAccounts || [])) {
@@ -374,6 +382,17 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
 
     // Update DB with results
     await updateBroadcastResults(broadcastId, results, 'sent');
+
+    if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
+      void attachInstagramMetadataToSocialpilotPost(
+        userId,
+        platData?.sourceJobId || platData?.source_job_id || broadcastId,
+        {
+          instagramMediaId: results.instagram.mediaId,
+          instagramUrl: results.instagram.url || results.instagram.permalink,
+        }
+      );
+    }
 
     if (platData?.autoDMConfig?.enabled && instagramPostType !== 'story' && results.instagram?.success) {
       try {

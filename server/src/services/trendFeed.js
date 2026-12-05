@@ -1,6 +1,10 @@
 import { communityFeedPost } from "./socialpilotPublishing.js";
 import IORedis from "ioredis";
 import crypto from "crypto";
+import axios from "axios";
+import { decryptToken as decryptTokenEncryption } from "./tokenEncryption.js";
+import { decryptToken as decryptInstaPilotToken } from "./instapilot.js";
+import { findDeletedInstagramTrendPostIds } from "../utils/instagramTrendSync.js";
 import {
   fetchYouTubeTrends,
   fetchYouTubeShorts,
@@ -185,6 +189,153 @@ async function writeCache(cache, key, value) {
   try {
     await cache.set(key, JSON.stringify(value), "EX", CACHE_TTL_SECONDS);
   } catch {}
+}
+
+export async function invalidateTrendFeedCache(cache = getTrendFeedCache()) {
+  if (!cache) return;
+  try {
+    const keys = await cache.keys("trend:feed:v4:*");
+    if (keys.length > 0) {
+      await cache.del(...keys);
+    }
+  } catch {}
+}
+
+const igTrendPruneCooldown = new Map();
+const IG_TREND_PRUNE_INTERVAL_MS = 45 * 1000;
+
+function safeDecryptTrendIgToken(encToken) {
+  if (!encToken) return null;
+  let decrypted = null;
+  if (typeof encToken === "string" && encToken.startsWith("enc:v1:")) {
+    try {
+      decrypted = decryptInstaPilotToken(encToken);
+    } catch {
+      try {
+        decrypted = decryptTokenEncryption(encToken);
+      } catch {
+        decrypted = encToken;
+      }
+    }
+  } else {
+    try {
+      decrypted = decryptTokenEncryption(encToken);
+    } catch {
+      decrypted = encToken;
+    }
+  }
+  if (typeof decrypted === "object" && decrypted !== null) {
+    return decrypted.pageAccessToken || decrypted.userAccessToken || decrypted.accessToken || null;
+  }
+  if (typeof decrypted === "string" && decrypted.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(decrypted);
+      return parsed.pageAccessToken || parsed.userAccessToken || parsed.accessToken || decrypted;
+    } catch {}
+  }
+  return decrypted;
+}
+
+async function pruneDeletedInstagramCommunityPosts(userId, rows = [], { supabase, refresh = false, cache = null } = {}) {
+  if (!userId || !supabase || !Array.isArray(rows) || rows.length === 0) return rows;
+
+  const hasIgCandidate = rows.some((r) => {
+    if (r?.source_platform !== "socialpilot") return false;
+    const tags = Array.isArray(r.niche_tags) ? r.niche_tags : [];
+    return tags.includes("platform:instagram") || String(r.creator || "").startsWith("@");
+  });
+  if (!hasIgCandidate) return rows;
+
+  const lastChecked = igTrendPruneCooldown.get(String(userId)) || 0;
+  if (!refresh && Date.now() - lastChecked < IG_TREND_PRUNE_INTERVAL_MS) {
+    return rows;
+  }
+  igTrendPruneCooldown.set(String(userId), Date.now());
+
+  try {
+    const [{ data: igAccounts }, { data: socialTokens }] = await Promise.all([
+      supabase
+        .from("instagram_accounts")
+        .select("id, instagram_business_account_id, instagram_username, access_token_encrypted")
+        .eq("user_id", userId)
+        .eq("is_connected", true),
+      supabase
+        .from("social_tokens")
+        .select("account_id, instagram_business_id, username, access_token")
+        .eq("user_id", userId)
+        .eq("provider", "instagram"),
+    ]);
+
+    const accountsToCheck = [];
+    const seenIgIds = new Set();
+
+    for (const acc of igAccounts || []) {
+      const igId = acc.instagram_business_account_id || acc.id;
+      const tokenRow = (socialTokens || []).find(
+        (t) => String(t.account_id) === String(igId) || String(t.instagram_business_id) === String(igId)
+      );
+      const token = safeDecryptTrendIgToken(tokenRow?.access_token) || safeDecryptTrendIgToken(acc.access_token_encrypted);
+      if (igId && token && !seenIgIds.has(String(igId))) {
+        seenIgIds.add(String(igId));
+        accountsToCheck.push({ igId: String(igId), username: acc.instagram_username || tokenRow?.username, token });
+      }
+    }
+
+    for (const row of socialTokens || []) {
+      const igId = row.instagram_business_id || row.account_id;
+      const token = safeDecryptTrendIgToken(row.access_token);
+      if (igId && token && !seenIgIds.has(String(igId))) {
+        seenIgIds.add(String(igId));
+        accountsToCheck.push({ igId: String(igId), username: row.username, token });
+      }
+    }
+
+    if (accountsToCheck.length === 0) return rows;
+
+    const snapshots = [];
+    for (const acc of accountsToCheck) {
+      try {
+        const isDirect = acc.token.startsWith("IG") || acc.token.startsWith("IGA");
+        const primaryUrl = isDirect
+          ? `https://graph.instagram.com/v24.0/${acc.igId}/media`
+          : `https://graph.facebook.com/v21.0/${acc.igId}/media`;
+        let res;
+        try {
+          res = await axios.get(primaryUrl, {
+            params: { access_token: acc.token, fields: "id,caption,permalink,timestamp", limit: 50 },
+            timeout: 4500,
+          });
+        } catch (err) {
+          if (!isDirect) throw err;
+          res = await axios.get("https://graph.instagram.com/v24.0/me/media", {
+            params: { access_token: acc.token, fields: "id,caption,permalink,timestamp", limit: 50 },
+            timeout: 4500,
+          });
+        }
+        if (Array.isArray(res?.data?.data)) {
+          snapshots.push({
+            username: acc.username,
+            mediaItems: res.data.data,
+            limit: 50,
+          });
+        }
+      } catch {
+        // Ignore transient Graph API failures so valid Trend Feed posts are never dropped
+      }
+    }
+
+    const idsToDelete = findDeletedInstagramTrendPostIds(rows, userId, snapshots);
+    if (idsToDelete.length > 0) {
+      await supabase.from("posts").delete().in("id", idsToDelete);
+      await invalidateTrendFeedCache(cache);
+      const deletedSet = new Set(idsToDelete.map(String));
+      return rows.filter((r) => !deletedSet.has(String(r.id)));
+    }
+  } catch (err) {
+    console.warn("[TREND-FEED] External Instagram post prune notice:", err?.message);
+  }
+
+  return rows;
 }
 
 export function scoreTrendPost(post, now = new Date()) {
@@ -667,8 +818,16 @@ export async function getCommunityFeedPage(params = {}, options = {}) {
   if (search) query = query.ilike('caption', `%${search}%`);
   const { data, error } = await query.limit(limit + 1);
   if (error) throw error;
-  const rows = (data || []).slice(0, limit);
-  const hasMore = (data || []).length > limit;
+  let fetchedRows = data || [];
+  if (options.userId && options.skipExternal !== true) {
+    fetchedRows = await pruneDeletedInstagramCommunityPosts(options.userId, fetchedRows, {
+      supabase: db,
+      refresh: Number(params.seed || params.refresh || 0) > 0,
+      cache: options.cache === undefined ? getTrendFeedCache() : options.cache,
+    });
+  }
+  const rows = fetchedRows.slice(0, limit);
+  const hasMore = fetchedRows.length > limit;
   const last = rows.at(-1);
   return { success: true, items: rows.map(communityFeedPost), hasMore, nextCursor: hasMore ? Buffer.from(JSON.stringify({ at: new Date(last.published_at).toISOString(), id: last.id })).toString('base64url') : null, cached: false };
 }
@@ -890,7 +1049,20 @@ export async function getTrendFeedPage(params = {}, options = {}) {
       }
 
       const { data, error } = await query.limit(CANDIDATE_LIMIT);
-      const combined = [...(spRows || []), ...(data || [])];
+      let cleanedSpRows = spRows || [];
+      if (userId && options.skipExternal !== true) {
+        cleanedSpRows = await pruneDeletedInstagramCommunityPosts(userId, cleanedSpRows, {
+          supabase,
+          refresh: refreshSeed > 0,
+          cache,
+        });
+      }
+      const deletedSpIds = new Set(
+        (spRows || [])
+          .filter((r) => !cleanedSpRows.some((kept) => String(kept.id) === String(r.id)))
+          .map((r) => String(r.id))
+      );
+      const combined = [...cleanedSpRows, ...(data || []).filter((r) => !deletedSpIds.has(String(r.id)))];
       const uniqueMap = new Map();
       for (const r of combined) {
         if (!uniqueMap.has(r.id)) uniqueMap.set(r.id, r);

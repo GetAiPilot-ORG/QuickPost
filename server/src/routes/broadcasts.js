@@ -1,7 +1,12 @@
 import express from 'express';
+import axios from 'axios';
 import { authenticateUser } from '../middleware/authenticateUser.js';
 import { getEntitlements } from '../services/entitlements.js';
 import supabase from '../services/supabase.js';
+import { decryptToken as decryptTokenEncryption } from '../services/tokenEncryption.js';
+import { decryptToken as decryptInstaPilotToken } from '../services/instapilot.js';
+import { deleteSocialpilotPostsForBroadcasts } from '../services/socialpilotPublishing.js';
+import { invalidateTrendFeedCache } from '../services/trendFeed.js';
 import {
   getBroadcasts,
   cancelBroadcast,
@@ -12,6 +17,153 @@ import {
 } from '../services/broadcasts.js';
 
 const router = express.Router();
+
+function safeDecryptBroadcastToken(encToken) {
+  if (!encToken) return null;
+  let decrypted = null;
+
+  if (typeof encToken === 'string' && encToken.startsWith('enc:v1:')) {
+    try {
+      decrypted = decryptInstaPilotToken(encToken);
+    } catch {
+      try {
+        decrypted = decryptTokenEncryption(encToken);
+      } catch {
+        decrypted = encToken;
+      }
+    }
+  } else {
+    try {
+      decrypted = decryptTokenEncryption(encToken);
+    } catch {
+      decrypted = encToken;
+    }
+  }
+
+  if (typeof decrypted === 'object' && decrypted !== null) {
+    return decrypted.pageAccessToken || decrypted.userAccessToken || decrypted.accessToken || null;
+  }
+  if (typeof decrypted === 'string' && decrypted.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(decrypted);
+      return parsed.pageAccessToken || parsed.userAccessToken || parsed.accessToken || decrypted;
+    } catch { }
+  }
+  return decrypted;
+}
+
+async function fetchInstagramMediaInsights(graphBase, mediaId, accessToken) {
+  const result = {};
+  const applyInsightItems = (items = []) => {
+    for (const item of items) {
+      const val = item.values?.[0]?.value ?? item.total_value?.value;
+      if (val !== undefined && val !== null && Number.isFinite(Number(val))) {
+        if (item.name === 'shares') result.shares = Number(val);
+        if (item.name === 'views' || item.name === 'reach' || item.name === 'impressions') {
+          if (result.views === undefined || item.name === 'views') result.views = Number(val);
+        }
+      }
+    }
+  };
+
+  try {
+    const insightsRes = await axios.get(`${graphBase}/${mediaId}/insights`, {
+      params: {
+        access_token: accessToken,
+        metric: 'shares,saved,reach,views',
+      },
+      timeout: 4000,
+    });
+    applyInsightItems(insightsRes.data?.data);
+  } catch {
+    try {
+      const sharesRes = await axios.get(`${graphBase}/${mediaId}/insights`, {
+        params: { access_token: accessToken, metric: 'shares' },
+        timeout: 4000,
+      });
+      applyInsightItems(sharesRes.data?.data);
+    } catch { }
+
+    try {
+      const viewsRes = await axios.get(`${graphBase}/${mediaId}/insights`, {
+        params: { access_token: accessToken, metric: 'views' },
+        timeout: 4000,
+      });
+      applyInsightItems(viewsRes.data?.data);
+    } catch {
+      try {
+        const reachRes = await axios.get(`${graphBase}/${mediaId}/insights`, {
+          params: { access_token: accessToken, metric: 'reach,impressions' },
+          timeout: 4000,
+        });
+        applyInsightItems(reachRes.data?.data);
+      } catch { }
+    }
+  }
+
+  return result;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function resolveInstagramAccessToken(userId, targetAccountId = null) {
+  if (targetAccountId) {
+    const idStr = String(targetAccountId).trim();
+    const isUuid = UUID_REGEX.test(idStr);
+    const socialFilter = isUuid
+      ? `account_id.eq.${idStr},instagram_business_id.eq.${idStr},id.eq.${idStr}`
+      : `account_id.eq.${idStr},instagram_business_id.eq.${idStr}`;
+
+    const { data: exactSocial } = await supabase
+      .from('social_tokens')
+      .select('access_token')
+      .eq('user_id', userId)
+      .eq('provider', 'instagram')
+      .or(socialFilter)
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const token = safeDecryptBroadcastToken(exactSocial?.access_token);
+    if (token) return token;
+
+    const igFilter = isUuid
+      ? `id.eq.${idStr},instagram_business_account_id.eq.${idStr},page_id.eq.${idStr}`
+      : `instagram_business_account_id.eq.${idStr},page_id.eq.${idStr}`;
+
+    const { data: exactIg } = await supabase
+      .from('instagram_accounts')
+      .select('access_token_encrypted')
+      .eq('user_id', userId)
+      .eq('is_connected', true)
+      .or(igFilter)
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const igToken = safeDecryptBroadcastToken(exactIg?.access_token_encrypted);
+    if (igToken) return igToken;
+  }
+
+  const { data: fallbackSocial } = await supabase
+    .from('social_tokens')
+    .select('access_token')
+    .eq('user_id', userId)
+    .eq('provider', 'instagram')
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const socialToken = safeDecryptBroadcastToken(fallbackSocial?.access_token);
+  if (socialToken) return socialToken;
+
+  const { data: fallbackIg } = await supabase
+    .from('instagram_accounts')
+    .select('access_token_encrypted')
+    .eq('user_id', userId)
+    .eq('is_connected', true)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return safeDecryptBroadcastToken(fallbackIg?.access_token_encrypted) || process.env.INSTAGRAM_ACCESS_TOKEN || null;
+}
 
 /**
  * @route   GET /api/broadcasts
@@ -125,7 +277,14 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
                     youtube_views: liveMatch.youtube_views,
                     youtube_comments: liveMatch.youtube_comments,
                     youtube_likes: liveMatch.youtube_likes,
-                    metrics: liveMatch.metrics,
+                    metrics: { ...(b.metrics || {}), ...(liveMatch.metrics || {}) },
+                    platform_data: {
+                      ...(b.platform_data || {}),
+                      youtube: {
+                        ...(b.platform_data?.youtube || {}),
+                        ...(liveMatch.platform_data?.youtube || {}),
+                      },
+                    },
                   };
                 }
               }
@@ -150,24 +309,13 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
       const connected = await getConnectedAccounts(req.user);
       const igAccounts = connected?.instagramAccounts || [];
       const fbAccounts = connected?.facebookAccounts || [];
-      const axios = (await import('axios')).default;
 
       // 1. Live Sync for connected Instagram accounts via Meta Graph API
       for (const account of igAccounts) {
         const targetIgId = account.instagram_business_id || account.id;
         if (!targetIgId) continue;
         try {
-          // Fetch token from social_tokens
-          const { data: tokenRow } = await supabase
-            .from('social_tokens')
-            .select('access_token')
-            .eq('user_id', userId)
-            .eq('provider', 'instagram')
-            .order('updated_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-
-          const accessToken = tokenRow?.access_token || process.env.INSTAGRAM_ACCESS_TOKEN;
+          const accessToken = await resolveInstagramAccessToken(userId, targetIgId);
           if (accessToken) {
             const isDirectToken = accessToken.startsWith('IG') || accessToken.startsWith('IGA');
             const graphEndpoint = isDirectToken
@@ -198,33 +346,54 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
             }
 
             const liveIgMedia = igRes?.data?.data || [];
-            const liveIgPosts = liveIgMedia.map(item => ({
-              id: `ig_live_${item.id}`,
-              user_id: userId,
-              caption: item.caption || '',
-              media_type: item.media_type === 'VIDEO' ? 'video' : 'image',
-              media_url: item.media_url || item.permalink,
-              thumbnail_url: item.thumbnail_url || item.media_url,
-              status: 'sent',
-              posted_at: item.timestamp,
-              created_at: item.timestamp,
-              selected_channels: [`instagram:${targetIgId}`, 'instagram'],
-              instagram_success: true,
-              instagram_post_id: item.id,
-              instagram_url: item.permalink,
-              metrics: {
-                likes: item.like_count || 0,
-                comments: item.comments_count || 0,
-              },
-              platform_data: {
-                instagram: {
-                  mediaId: item.id,
-                  url: item.permalink,
+            const igInsightsBase = isDirectToken
+              ? (process.env.IG_GRAPH_BASE_URL || 'https://graph.instagram.com/v24.0').replace(/\/+$/, '')
+              : `https://graph.facebook.com/${process.env.META_GRAPH_VERSION || 'v21.0'}`;
+            const insightsByMediaId = new Map();
+            const recentForInsights = liveIgMedia.slice(0, 20);
+            const settledInsights = await Promise.allSettled(
+              recentForInsights.map((item) => fetchInstagramMediaInsights(igInsightsBase, item.id, accessToken))
+            );
+            settledInsights.forEach((resItem, idx) => {
+              if (resItem.status === 'fulfilled' && resItem.value) {
+                insightsByMediaId.set(String(recentForInsights[idx].id), resItem.value);
+              }
+            });
+
+            const liveIgPosts = liveIgMedia.map(item => {
+              const insight = insightsByMediaId.get(String(item.id)) || {};
+              return {
+                id: `ig_live_${item.id}`,
+                user_id: userId,
+                caption: item.caption || '',
+                media_type: item.media_type === 'VIDEO' ? 'video' : 'image',
+                media_url: item.media_url || item.permalink,
+                thumbnail_url: item.thumbnail_url || item.media_url,
+                status: 'sent',
+                posted_at: item.timestamp,
+                created_at: item.timestamp,
+                selected_channels: [`instagram:${targetIgId}`, 'instagram'],
+                instagram_success: true,
+                instagram_post_id: item.id,
+                instagram_url: item.permalink,
+                metrics: {
                   likes: item.like_count || 0,
                   comments: item.comments_count || 0,
+                  ...(insight.shares !== undefined ? { shares: insight.shares } : {}),
+                  ...(insight.views !== undefined ? { views: insight.views } : {}),
+                },
+                platform_data: {
+                  instagram: {
+                    mediaId: item.id,
+                    url: item.permalink,
+                    likes: item.like_count || 0,
+                    comments: item.comments_count || 0,
+                    ...(insight.shares !== undefined ? { shares: insight.shares } : {}),
+                    ...(insight.views !== undefined ? { views: insight.views } : {}),
+                  }
                 }
-              }
-            }));
+              };
+            });
 
             const liveIgIds = new Set(liveIgMedia.map(m => String(m.id)));
             const oldestTimestamp = liveIgMedia.length > 0
@@ -234,6 +403,7 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
             // Prune / Deactivate Instagram posts deleted externally on Instagram
             const deletedDbPostIds = [];
             const deletedMediaIds = [];
+            const deletedBroadcastRecords = [];
 
             broadcasts = broadcasts.filter(b => {
               if (!b.instagram_post_id || String(b.id).startsWith('ig_live_')) return true;
@@ -243,6 +413,7 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
               if (isWithinLiveWindow && !liveIgIds.has(String(b.instagram_post_id))) {
                 console.log(`🗑️ [BROADCASTS] Detected Instagram post deleted externally: ${b.instagram_post_id} (broadcast ${b.id})`);
                 deletedMediaIds.push(b.instagram_post_id);
+                deletedBroadcastRecords.push(b);
 
                 const hasOtherLiveChannels = b.youtube_success || b.facebook_success || b.pinterest_success || b.linkedin_success || b.x_success || b.threads_success;
                 if (!hasOtherLiveChannels) {
@@ -259,9 +430,14 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
               return true;
             });
 
-            // Asynchronously delete from DB and deactivate linked AutoDM automations
+            // Asynchronously delete from DB, deactivate linked AutoDM automations, and remove from Trends page
             if (deletedDbPostIds.length > 0) {
               supabase.from('broadcasts').delete().in('id', deletedDbPostIds).then();
+            }
+            if (deletedBroadcastRecords.length > 0) {
+              deleteSocialpilotPostsForBroadcasts(userId, deletedBroadcastRecords).then((deletedTrendIds) => {
+                if (deletedTrendIds.length > 0) void invalidateTrendFeedCache();
+              });
             }
             if (deletedMediaIds.length > 0) {
               supabase.from('automations')
@@ -283,7 +459,14 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
                     thumbnail_url: match.thumbnail_url || b.thumbnail_url,
                     media_url: match.media_url || b.media_url,
                     caption: b.caption || match.caption,
-                    metrics: match.metrics,
+                    metrics: { ...(b.metrics || {}), ...(match.metrics || {}) },
+                    platform_data: {
+                      ...(b.platform_data || {}),
+                      instagram: {
+                        ...(b.platform_data?.instagram || {}),
+                        ...(match.platform_data?.instagram || {}),
+                      },
+                    },
                   };
                 }
               }
@@ -311,14 +494,14 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
             .eq('account_id', account.id)
             .maybeSingle();
 
-          const accessToken = tokenRow?.access_token || process.env.FACEBOOK_ACCESS_TOKEN;
+          const accessToken = safeDecryptBroadcastToken(tokenRow?.access_token) || process.env.FACEBOOK_ACCESS_TOKEN;
           if (accessToken) {
             const fbRes = await axios.get(
               `https://graph.facebook.com/v19.0/${account.id}/published_posts`,
               {
                 params: {
                   access_token: accessToken,
-                  fields: 'id,message,created_time,permalink_url,full_picture,reactions.summary(true),comments.summary(true)',
+                  fields: 'id,message,created_time,permalink_url,full_picture,reactions.summary(true),comments.summary(true),shares',
                   limit: 50
                 }
               }
@@ -341,6 +524,7 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
               metrics: {
                 reactions: item.reactions?.summary?.total_count || 0,
                 comments: item.comments?.summary?.total_count || 0,
+                shares: item.shares?.count || 0,
               },
               platform_data: {
                 facebook: {
@@ -348,6 +532,7 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
                   url: item.permalink_url,
                   reactions: item.reactions?.summary?.total_count || 0,
                   comments: item.comments?.summary?.total_count || 0,
+                  shares: item.shares?.count || 0,
                 }
               }
             }));
@@ -393,7 +578,14 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
                     ...b,
                     thumbnail_url: match.thumbnail_url || b.thumbnail_url,
                     caption: b.caption || match.caption,
-                    metrics: match.metrics,
+                    metrics: { ...(b.metrics || {}), ...(match.metrics || {}) },
+                    platform_data: {
+                      ...(b.platform_data || {}),
+                      facebook: {
+                        ...(b.platform_data?.facebook || {}),
+                        ...(match.platform_data?.facebook || {}),
+                      },
+                    },
                   };
                 }
               }
@@ -410,6 +602,147 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
       }
     } catch (metaErr) {
       console.warn('[BROADCASTS] Live Meta API sync error:', metaErr.message);
+    }
+
+    // ── Live Bluesky API Post Sync ──
+    try {
+      const { getConnectedAccounts } = await import('../services/supabase.js');
+      const connected = await getConnectedAccounts(req.user);
+      const bskyAccounts = connected?.blueskyAccounts || [];
+
+      for (const account of bskyAccounts) {
+        const actor = account.bluesky_did || account.did || account.bluesky_handle || account.handle || account.username;
+        if (!actor) continue;
+
+        try {
+          const feedRes = await axios.get(
+            'https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed',
+            {
+              params: {
+                actor,
+                limit: 50,
+                filter: 'posts_no_replies',
+              },
+              timeout: 5000,
+            }
+          );
+
+          const feedItems = (feedRes.data?.feed || []).filter(
+            (item) => item?.post && item.reason?.$type !== 'app.bsky.feed.defs#reasonRepost'
+          );
+
+          const liveBskyPosts = feedItems.map((item) => {
+            const post = item.post;
+            const uri = String(post.uri || '');
+            const rkey = uri.split('/').pop() || uri;
+            const authorHandle = post.author?.handle || account.bluesky_handle || account.handle || account.username || actor;
+            const bskyUrl = `https://bsky.app/profile/${authorHandle}/post/${rkey}`;
+            const images = post.embed?.images || post.embed?.media?.images || [];
+            const mediaUrls = images.map((img) => img.fullsize || img.thumb).filter(Boolean);
+            const videoThumb = post.embed?.thumbnail || post.embed?.media?.thumbnail || null;
+            const isVideo = Boolean(post.embed?.$type?.includes('video') || videoThumb);
+            const thumb = mediaUrls[0] || videoThumb || null;
+            const createdAt = post.record?.createdAt || post.indexedAt || new Date().toISOString();
+
+            return {
+              id: `bsky_live_${rkey}`,
+              user_id: userId,
+              caption: post.record?.text || '',
+              media_type: isVideo ? 'video' : (mediaUrls.length > 0 ? 'image' : 'text'),
+              media_url: thumb,
+              media_urls: mediaUrls,
+              thumbnail_url: thumb,
+              status: 'sent',
+              posted_at: createdAt,
+              created_at: createdAt,
+              selected_channels: [`bluesky:${account.id}`, 'bluesky'],
+              bluesky_success: true,
+              bluesky_post_id: uri,
+              bluesky_url: bskyUrl,
+              metrics: {
+                likes: post.likeCount || 0,
+                comments: post.replyCount || 0,
+                shares: (post.repostCount || 0) + (post.quoteCount || 0),
+              },
+              platform_data: {
+                bluesky: {
+                  uri,
+                  rkey,
+                  did: post.author?.did || account.bluesky_did || account.did,
+                  url: bskyUrl,
+                  likes: post.likeCount || 0,
+                  comments: post.replyCount || 0,
+                  reposts: post.repostCount || 0,
+                  quotes: post.quoteCount || 0,
+                },
+              },
+            };
+          });
+
+          const liveUris = new Set(liveBskyPosts.map((p) => String(p.bluesky_post_id)));
+          const oldestBskyTimestamp = liveBskyPosts.length > 0
+            ? Math.min(...liveBskyPosts.map((p) => new Date(p.posted_at).getTime()).filter(Boolean))
+            : null;
+
+          const deletedBskyDbIds = [];
+          broadcasts = broadcasts.filter((b) => {
+            if (!b.bluesky_post_id || String(b.id).startsWith('bsky_live_')) return true;
+            const postTime = new Date(b.posted_at || b.created_at).getTime();
+            const isWithinLiveWindow = oldestBskyTimestamp ? (postTime >= oldestBskyTimestamp - 60000) : true;
+            if (isWithinLiveWindow && !liveUris.has(String(b.bluesky_post_id))) {
+              const hasOtherLiveChannels = b.youtube_success || b.instagram_success || b.facebook_success || b.pinterest_success || b.linkedin_success || b.x_success || b.threads_success;
+              if (!hasOtherLiveChannels) {
+                deletedBskyDbIds.push(b.id);
+                return false;
+              } else {
+                b.bluesky_success = false;
+                b.bluesky_post_id = null;
+                b.bluesky_url = null;
+                supabase.from('broadcasts').update({ bluesky_success: false, bluesky_post_id: null, bluesky_url: null }).eq('id', b.id).then();
+                return true;
+              }
+            }
+            return true;
+          });
+          if (deletedBskyDbIds.length > 0) {
+            supabase.from('broadcasts').delete().in('id', deletedBskyDbIds).then();
+          }
+
+          const existingBskyUris = new Set(broadcasts.map((b) => b.bluesky_post_id).filter(Boolean));
+          const newBskyLive = liveBskyPosts.filter((p) => !existingBskyUris.has(p.bluesky_post_id));
+
+          broadcasts = broadcasts.map((b) => {
+            if (b.bluesky_post_id) {
+              const match = liveBskyPosts.find((p) => p.bluesky_post_id === b.bluesky_post_id);
+              if (match) {
+                return {
+                  ...b,
+                  thumbnail_url: match.thumbnail_url || b.thumbnail_url,
+                  caption: b.caption || match.caption,
+                  bluesky_url: b.bluesky_url || match.bluesky_url,
+                  metrics: { ...(b.metrics || {}), ...(match.metrics || {}) },
+                  platform_data: {
+                    ...(b.platform_data || {}),
+                    bluesky: {
+                      ...(b.platform_data?.bluesky || {}),
+                      ...(match.platform_data?.bluesky || {}),
+                    },
+                  },
+                };
+              }
+            }
+            return b;
+          });
+
+          if (status !== 'scheduled') {
+            broadcasts = [...newBskyLive, ...broadcasts];
+          }
+        } catch (bskyErr) {
+          console.warn(`[BROADCASTS] Could not sync live Bluesky posts for account ${account.id}:`, bskyErr.message);
+        }
+      }
+    } catch (bskySyncErr) {
+      console.warn('[BROADCASTS] Live Bluesky sync error:', bskySyncErr.message);
     }
 
     // ── Strictly sort newest-first so freshly published posts are at the top ──
@@ -460,6 +793,242 @@ router.get('/broadcasts/stats', authenticateUser, async (req, res) => {
     res.json({ success: true, ...stats });
   } catch (error) {
     res.status(500).json({ success: false, error: 'Failed to fetch stats' });
+  }
+});
+
+/**
+ * @route   GET /api/broadcasts/post-metrics
+ * @desc    Fetch live engagement metrics and recent comments for a single published post
+ * @access  Protected
+ */
+router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    const userId = req.user.userId;
+    const platform = String(req.query.platform || '').split(':')[0].toLowerCase();
+    const postId = String(req.query.postId || '').replace(/^(ig_live_|fb_live_|yt_live_)/, '').trim();
+    const accountId = req.query.accountId ? String(req.query.accountId).trim() : null;
+
+    if (!platform || !postId) {
+      return res.json({ success: true, metrics: {}, recentComments: [] });
+    }
+
+    if (platform === 'instagram') {
+      const accessToken = await resolveInstagramAccessToken(userId, accountId);
+      if (!accessToken) {
+        return res.json({ success: true, metrics: {}, recentComments: [] });
+      }
+      const isDirectToken = accessToken.startsWith('IG') || accessToken.startsWith('IGA');
+      const graphVersion = process.env.META_GRAPH_VERSION || 'v21.0';
+      const graphBase = isDirectToken
+        ? (process.env.IG_GRAPH_BASE_URL || 'https://graph.instagram.com/v24.0').replace(/\/+$/, '')
+        : `https://graph.facebook.com/${graphVersion}`;
+
+      const metrics = {};
+      let recentComments = [];
+
+      try {
+        const mediaRes = await axios.get(`${graphBase}/${postId}`, {
+          params: {
+            access_token: accessToken,
+            fields: 'id,like_count,comments_count',
+          },
+          timeout: 5000,
+        });
+        if (mediaRes.data?.like_count !== undefined) metrics.likes = Number(mediaRes.data.like_count) || 0;
+        if (mediaRes.data?.comments_count !== undefined) metrics.comments = Number(mediaRes.data.comments_count) || 0;
+      } catch (err) {
+        console.warn(`[POST_METRICS] Instagram media fetch failed for ${postId}:`, err.response?.data?.error?.message || err.message);
+      }
+
+      const insightMetrics = await fetchInstagramMediaInsights(graphBase, postId, accessToken);
+      Object.assign(metrics, insightMetrics);
+
+      try {
+        const commentsRes = await axios.get(`${graphBase}/${postId}/comments`, {
+          params: {
+            access_token: accessToken,
+            fields: 'id,text,username,from{id,username},timestamp,like_count',
+            limit: 10,
+          },
+          timeout: 5000,
+        });
+        const rawComments = commentsRes.data?.data || [];
+        const contactById = new Map();
+        const contactByUsername = new Map();
+        if (rawComments.length > 0) {
+          const [{ data: contactRows }, { data: igAccountRows }] = await Promise.all([
+            supabase
+              .from('contacts')
+              .select('instagram_user_id, username, full_name, profile_picture_url')
+              .eq('user_id', userId),
+            supabase
+              .from('instagram_accounts')
+              .select('instagram_business_account_id, instagram_username, profile_picture_url')
+              .eq('user_id', userId),
+          ]);
+          for (const row of contactRows || []) {
+            if (row.instagram_user_id) contactById.set(String(row.instagram_user_id), row);
+            if (row.username) contactByUsername.set(String(row.username).replace(/^@/, '').toLowerCase(), row);
+          }
+          for (const acc of igAccountRows || []) {
+            const uname = String(acc.instagram_username || '').replace(/^@/, '').toLowerCase();
+            if (acc.instagram_business_account_id && !contactById.has(String(acc.instagram_business_account_id))) {
+              contactById.set(String(acc.instagram_business_account_id), {
+                username: acc.instagram_username,
+                profile_picture_url: acc.profile_picture_url,
+              });
+            }
+            if (uname && !contactByUsername.has(uname)) {
+              contactByUsername.set(uname, {
+                username: acc.instagram_username,
+                profile_picture_url: acc.profile_picture_url,
+              });
+            }
+          }
+        }
+
+        recentComments = rawComments.map((c) => {
+          const fromId = c.from?.id ? String(c.from.id) : null;
+          const rawUsername = c.username || c.from?.username || c.from?.name || '';
+          const normUsername = rawUsername.replace(/^@/, '').toLowerCase();
+          const matched = (fromId && contactById.get(fromId)) || (normUsername && contactByUsername.get(normUsername)) || null;
+          const author = rawUsername || matched?.username || matched?.full_name || 'Instagram user';
+          return {
+            id: c.id,
+            author,
+            fullName: matched?.full_name || null,
+            avatar: matched?.profile_picture_url || null,
+            text: c.text || '',
+            createdAt: c.timestamp || null,
+            likes: Number(c.like_count || 0),
+          };
+        });
+      } catch {
+        // Ignore comment thread fetch failure when scope is unavailable
+      }
+
+      return res.json({ success: true, metrics, recentComments });
+    }
+
+    if (platform === 'facebook') {
+      let fbQuery = supabase
+        .from('social_tokens')
+        .select('access_token')
+        .eq('user_id', userId)
+        .eq('provider', 'facebook')
+        .order('updated_at', { ascending: false })
+        .limit(1);
+      if (accountId) {
+        const fbFilter = UUID_REGEX.test(accountId)
+          ? `account_id.eq.${accountId},page_id.eq.${accountId},id.eq.${accountId}`
+          : `account_id.eq.${accountId},page_id.eq.${accountId}`;
+        fbQuery = fbQuery.or(fbFilter);
+      }
+      const { data: tokenRow } = await fbQuery.maybeSingle();
+      const accessToken = safeDecryptBroadcastToken(tokenRow?.access_token) || process.env.FACEBOOK_ACCESS_TOKEN;
+      if (!accessToken) {
+        return res.json({ success: true, metrics: {}, recentComments: [] });
+      }
+
+      const metrics = {};
+      let recentComments = [];
+
+      try {
+        const fbRes = await axios.get(`https://graph.facebook.com/v19.0/${postId}`, {
+          params: {
+            access_token: accessToken,
+            fields: 'id,reactions.summary(true),comments.summary(true),shares',
+          },
+          timeout: 5000,
+        });
+        if (fbRes.data?.reactions?.summary?.total_count !== undefined) {
+          metrics.likes = Number(fbRes.data.reactions.summary.total_count) || 0;
+        }
+        if (fbRes.data?.comments?.summary?.total_count !== undefined) {
+          metrics.comments = Number(fbRes.data.comments.summary.total_count) || 0;
+        }
+        metrics.shares = Number(fbRes.data?.shares?.count || 0);
+      } catch (err) {
+        console.warn(`[POST_METRICS] Facebook post fetch failed for ${postId}:`, err.response?.data?.error?.message || err.message);
+      }
+
+      try {
+        const commentsRes = await axios.get(`https://graph.facebook.com/v19.0/${postId}/comments`, {
+          params: {
+            access_token: accessToken,
+            fields: 'id,message,from,created_time',
+            limit: 10,
+          },
+          timeout: 5000,
+        });
+        recentComments = (commentsRes.data?.data || []).map((c) => ({
+          id: c.id,
+          author: c.from?.name || 'Facebook user',
+          text: c.message || '',
+          createdAt: c.created_time || null,
+        }));
+      } catch { }
+
+      return res.json({ success: true, metrics, recentComments });
+    }
+
+    if (platform === 'youtube') {
+      const { default: googleOAuth } = await import('../services/googleOAuth.js');
+      const { google } = await import('googleapis');
+      const accessToken = await googleOAuth.getValidAccessToken(userId, accountId);
+      if (!accessToken) {
+        return res.json({ success: true, metrics: {}, recentComments: [] });
+      }
+
+      const client = googleOAuth.createClient();
+      client.setCredentials({ access_token: accessToken });
+      const youtube = google.youtube({ version: 'v3', auth: client });
+
+      const metrics = {};
+      let recentComments = [];
+
+      try {
+        const videoRes = await youtube.videos.list({
+          part: ['statistics'],
+          id: [postId],
+        });
+        const stats = videoRes.data?.items?.[0]?.statistics;
+        if (stats) {
+          if (stats.viewCount !== undefined) metrics.views = Number(stats.viewCount) || 0;
+          if (stats.likeCount !== undefined) metrics.likes = Number(stats.likeCount) || 0;
+          if (stats.commentCount !== undefined) metrics.comments = Number(stats.commentCount) || 0;
+        }
+      } catch (err) {
+        console.warn(`[POST_METRICS] YouTube video fetch failed for ${postId}:`, err.message);
+      }
+
+      try {
+        const threadsRes = await youtube.commentThreads.list({
+          part: ['snippet'],
+          videoId: postId,
+          maxResults: 10,
+          order: 'time',
+        });
+        recentComments = (threadsRes.data?.items || []).map((item) => {
+          const s = item.snippet?.topLevelComment?.snippet || {};
+          return {
+            id: item.id,
+            author: s.authorDisplayName || 'YouTube user',
+            text: s.textOriginal || s.textDisplay || '',
+            createdAt: s.publishedAt || null,
+            likes: Number(s.likeCount || 0),
+          };
+        });
+      } catch { }
+
+      return res.json({ success: true, metrics, recentComments });
+    }
+
+    return res.json({ success: true, metrics: {}, recentComments: [] });
+  } catch (error) {
+    console.warn('[POST_METRICS] Unexpected error:', error.message);
+    return res.json({ success: true, metrics: {}, recentComments: [] });
   }
 });
 
@@ -601,6 +1170,10 @@ router.delete('/broadcasts/:id', authenticateUser, async (req, res) => {
     }
 
     await deleteBroadcast(id);
+    const deletedTrendIds = await deleteSocialpilotPostsForBroadcasts(userId, [broadcast]);
+    if (deletedTrendIds.length > 0) {
+      await invalidateTrendFeedCache();
+    }
     res.json({
       success: true,
       message: 'Post deleted successfully',
