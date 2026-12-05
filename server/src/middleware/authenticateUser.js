@@ -1,9 +1,17 @@
 import dotenv from 'dotenv';
 import path from 'path';
+import crypto from 'crypto';
+import dns from 'dns';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import jwt from 'jsonwebtoken';
 import { createOrUpdateUser } from '../services/supabase.js';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes without setDefaultResultOrder
+}
 
 dotenv.config();
 if (!process.env.SUPABASE_URL || !process.env.JWT_SECRET) {
@@ -35,6 +43,20 @@ function getSupabaseAdmin() {
 }
 
 const userSyncCache = new Map();
+const verifiedTokenCache = new Map();
+const jwksCache = {
+  keysByKid: new Map(),
+  allKeys: [],
+  fetchedAt: 0,
+  lastAttemptAt: 0,
+  inFlight: null,
+};
+
+const JWKS_TTL_MS = 60 * 60 * 1000;
+const JWKS_RETRY_COOLDOWN_MS = 60 * 1000;
+const TOKEN_CACHE_TTL_MS = 60 * 1000;
+const ASYMMETRIC_ALGS = new Set(['ES256', 'ES384', 'ES512', 'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'EdDSA']);
+const SYMMETRIC_ALGS = new Set(['HS256', 'HS384', 'HS512']);
 
 function isUsableBearerToken(token) {
   return (
@@ -46,11 +68,131 @@ function isUsableBearerToken(token) {
   );
 }
 
+function getCandidateJwksUrls() {
+  const baseUrls = [process.env.SUPABASE_URL, process.env.AUTODM_SUPABASE_URL]
+    .map((u) => String(u || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  return Array.from(new Set(baseUrls)).map((base) => `${base}/auth/v1/.well-known/jwks.json`);
+}
+
+async function fetchJwksKeys(force = false) {
+  const now = Date.now();
+  if (!force && jwksCache.allKeys.length > 0 && now - jwksCache.fetchedAt < JWKS_TTL_MS) {
+    return jwksCache;
+  }
+  if (force && now - jwksCache.lastAttemptAt < JWKS_RETRY_COOLDOWN_MS && jwksCache.allKeys.length > 0) {
+    return jwksCache;
+  }
+  if (jwksCache.inFlight) {
+    return jwksCache.inFlight;
+  }
+
+  jwksCache.lastAttemptAt = now;
+  jwksCache.inFlight = (async () => {
+    const urls = getCandidateJwksUrls();
+    const nextByKid = new Map();
+    const nextAll = [];
+
+    for (const url of urls) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 5000);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (!res.ok) continue;
+
+        const payload = await res.json();
+        const keys = Array.isArray(payload?.keys) ? payload.keys : [];
+        for (const jwk of keys) {
+          try {
+            const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+            const entry = { publicKey, alg: jwk.alg || null, kid: jwk.kid || null };
+            nextAll.push(entry);
+            if (jwk.kid) {
+              nextByKid.set(jwk.kid, entry);
+            }
+          } catch {
+            // Skip malformed JWK entry
+          }
+        }
+      } catch {
+        // Ignore single JWKS URL failure; try next candidate
+      }
+    }
+
+    if (nextAll.length > 0) {
+      jwksCache.keysByKid = nextByKid;
+      jwksCache.allKeys = nextAll;
+      jwksCache.fetchedAt = Date.now();
+    }
+    return jwksCache;
+  })().finally(() => {
+    jwksCache.inFlight = null;
+  });
+
+  return jwksCache.inFlight;
+}
+
 /**
- * Verify JWT token locally against candidate Supabase JWT secrets.
- * Handles both base64-encoded secret buffers (standard for Supabase HS256) and raw strings.
+ * Verify JWT token locally against Supabase JWKS (ES256/RS256/etc.) or symmetric HS* secrets.
  */
-function verifyTokenLocally(token) {
+async function verifyTokenLocally(token) {
+  const decodedComplete = jwt.decode(token, { complete: true });
+  const header = decodedComplete?.header || {};
+  const alg = header.alg;
+
+  if (!alg || alg === 'none') {
+    return { decoded: null, error: new Error('Invalid JWT header algorithm') };
+  }
+
+  // 1. Asymmetric Supabase tokens (ES256, RS256, etc.) verified via cached JWKS
+  if (ASYMMETRIC_ALGS.has(alg)) {
+    let cache = await fetchJwksKeys(false);
+    let candidateEntries = header.kid && cache.keysByKid.has(header.kid)
+      ? [cache.keysByKid.get(header.kid)]
+      : [];
+
+    if (candidateEntries.length === 0 && header.kid) {
+      cache = await fetchJwksKeys(true);
+      if (cache.keysByKid.has(header.kid)) {
+        candidateEntries = [cache.keysByKid.get(header.kid)];
+      }
+    }
+
+    if (candidateEntries.length === 0 && !header.kid) {
+      candidateEntries = cache.allKeys;
+    }
+
+    if (candidateEntries.length === 0) {
+      return {
+        decoded: null,
+        error: new Error(`No matching JWKS public key found for alg=${alg}${header.kid ? ` kid=${header.kid}` : ''}`),
+      };
+    }
+
+    let caughtExpiredError = null;
+    let caughtOtherError = null;
+    for (const entry of candidateEntries) {
+      try {
+        const decoded = jwt.verify(token, entry.publicKey, { algorithms: [alg] });
+        return { decoded, error: null };
+      } catch (err) {
+        if (err.name === 'TokenExpiredError') {
+          caughtExpiredError = err;
+        } else {
+          caughtOtherError = err;
+        }
+      }
+    }
+
+    return { decoded: null, error: caughtExpiredError || caughtOtherError };
+  }
+
+  // 2. Symmetric tokens (HS256/HS384/HS512) verified against configured secrets
+  if (!SYMMETRIC_ALGS.has(alg)) {
+    return { decoded: null, error: new Error(`Unsupported JWT algorithm: ${alg}`) };
+  }
+
   const candidateSecrets = [
     process.env.JWT_SECRET,
     process.env.AUTODM_SUPABASE_JWT_SECRET,
@@ -61,11 +203,11 @@ function verifyTokenLocally(token) {
   let caughtOtherError = null;
 
   for (const secret of candidateSecrets) {
-    // 1. Try decoding as base64 Buffer (standard Supabase 64-byte secret)
+    // Try decoding as base64 Buffer (standard Supabase 64-byte secret)
     try {
       const buf = Buffer.from(secret, 'base64');
       if (buf.length >= 32) {
-        const decoded = jwt.verify(token, buf);
+        const decoded = jwt.verify(token, buf, { algorithms: [alg] });
         return { decoded, error: null };
       }
     } catch (err) {
@@ -76,9 +218,9 @@ function verifyTokenLocally(token) {
       }
     }
 
-    // 2. Try raw UTF-8 string
+    // Try raw UTF-8 string
     try {
-      const decoded = jwt.verify(token, secret);
+      const decoded = jwt.verify(token, secret, { algorithms: [alg] });
       return { decoded, error: null };
     } catch (err) {
       if (err.name === 'TokenExpiredError') {
@@ -92,9 +234,38 @@ function verifyTokenLocally(token) {
   return { decoded: null, error: caughtExpiredError || caughtOtherError };
 }
 
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function getCachedVerifiedUser(tokenHash) {
+  const entry = verifiedTokenCache.get(tokenHash);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    verifiedTokenCache.delete(tokenHash);
+    return null;
+  }
+  return entry.user;
+}
+
+function setCachedVerifiedUser(tokenHash, user, tokenExpSeconds) {
+  if (!user) return;
+  const now = Date.now();
+  let expiresAt = now + TOKEN_CACHE_TTL_MS;
+  if (tokenExpSeconds && !Number.isNaN(tokenExpSeconds)) {
+    expiresAt = Math.min(expiresAt, tokenExpSeconds * 1000);
+  }
+  if (expiresAt <= now) return;
+  if (verifiedTokenCache.size >= 500) {
+    const firstKey = verifiedTokenCache.keys().next().value;
+    if (firstKey) verifiedTokenCache.delete(firstKey);
+  }
+  verifiedTokenCache.set(tokenHash, { user, expiresAt });
+}
+
 /**
  * Authentication middleware
- * Verifies Supabase JWT via supabaseAdmin.auth.getUser() or fallback local verification.
+ * Verifies Supabase JWT via supabaseAdmin.auth.getUser() or fallback local JWKS/JWT verification.
  */
 export async function authenticateUser(req, res, next) {
   try {
@@ -141,16 +312,18 @@ export async function authenticateUser(req, res, next) {
       });
     }
 
-    // 1. Verify token via Supabase Admin API
-    let user = null;
+    const tokenHash = hashToken(token);
+    let user = getCachedVerifiedUser(tokenHash);
     let authError = null;
     const admin = getSupabaseAdmin();
 
-    if (admin) {
+    // 1. Verify token via Supabase Admin API when not recently cached
+    if (!user && admin) {
       try {
         const { data, error } = await admin.auth.getUser(token);
         if (!error && data?.user) {
           user = data.user;
+          setCachedVerifiedUser(tokenHash, user, tokenExpSeconds);
         } else if (error) {
           authError = error;
         }
@@ -159,9 +332,15 @@ export async function authenticateUser(req, res, next) {
       }
     }
 
-    // 2. Fallback to local JWT verification with Supabase JWT secrets (supporting base64 buffer)
-    if (!user) {
-      const localResult = verifyTokenLocally(token);
+    // 2. Fallback to local verification (JWKS for ES256/RS256 Supabase tokens, or symmetric HS256 secrets)
+    // Skip local fallback if Supabase explicitly reported that the session/user no longer exists
+    const isExplicitSessionRevoked =
+      authError?.code === 'session_not_found' ||
+      authError?.code === 'user_not_found' ||
+      /session.*not exist|user.*not exist/i.test(authError?.message || '');
+
+    if (!user && !isExplicitSessionRevoked) {
+      const localResult = await verifyTokenLocally(token);
       if (localResult.decoded) {
         const dec = localResult.decoded;
         user = {
@@ -180,8 +359,9 @@ export async function authenticateUser(req, res, next) {
               null,
           },
         };
+        setCachedVerifiedUser(tokenHash, user, dec.exp || tokenExpSeconds);
         authError = null;
-      } else if (localResult.error) {
+      } else if (localResult.error && !authError) {
         authError = localResult.error;
       }
     }

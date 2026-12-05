@@ -6,6 +6,7 @@ import {
   Flame,
   Search,
   RefreshCw,
+  Trash2,
   Bookmark,
   BookmarkCheck,
   Send,
@@ -94,7 +95,7 @@ import apiClient from "../utils/apiClient";
 import ComposerModal from "../components/ComposerModal";
 
 const PAGE_SIZE = 24;
-const MAX_SEEN_IDS = 50;
+const MAX_SEEN_IDS = 180;
 
 const SKELETON_HEIGHTS = [
   "h-64 sm:h-72",
@@ -337,7 +338,7 @@ export function getClientPostKey(post) {
   if (ytMatch && ytMatch[1]) {
     return `yt_${ytMatch[1]}`;
   }
-  const pinMatch = String(post.source_url || "").match(/pin\/(\d+)/i);
+  const pinMatch = String(post.source_url || "").match(/pin\/([\w-]+)/i);
   if (pinMatch && pinMatch[1]) {
     return `pin_${pinMatch[1]}`;
   }
@@ -508,11 +509,36 @@ function getPlatformMeta(platform) {
 // -----------------------------------------------------------------------------
 // REDESIGNED TREND CARD (Pinterest Style: Image-First, Exact Natural Proportions, Zero Cropping)
 // -----------------------------------------------------------------------------
+let youtubePreconnectInjected = false;
+function ensureYouTubePreconnect() {
+  if (youtubePreconnectInjected || typeof document === "undefined") return;
+  youtubePreconnectInjected = true;
+  ["https://www.youtube.com", "https://i.ytimg.com", "https://www.google.com"].forEach((href) => {
+    if (!document.head.querySelector(`link[rel="preconnect"][href="${href}"]`)) {
+      const link = document.createElement("link");
+      link.rel = "preconnect";
+      link.href = href;
+      document.head.appendChild(link);
+    }
+  });
+}
+
 function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpenDetails }) {
   const [isHovered, setIsHovered] = useState(false);
-  const [isMuted, setIsMuted] = useState(true);
+  const [isNearViewport, setIsNearViewport] = useState(false);
+  const [ytPlaying, setYtPlaying] = useState(false);
   const [imageError, setImageError] = useState(false);
+  const [mediaBoxSize, setMediaBoxSize] = useState({ w: 260, h: 450 });
+  const cardRef = useRef(null);
+  const mediaBoxRef = useRef(null);
   const videoRef = useRef(null);
+  const iframeRef = useRef(null);
+  const isHoveredRef = useRef(false);
+  const ytFallbackTimerRef = useRef(null);
+  const ytCleanTimerRef = useRef(null);
+  const ytCleanRef = useRef(false);
+  const ytHasPlayedRef = useRef(false);
+  const ytLoopLockRef = useRef(0);
 
   const videoId = (post.source_platform === "youtube" || post.target_platform === "youtube") ? getYouTubeVideoId(post) : null;
   const isPexels = post.source_platform === "pexels" && Boolean(post.video_url);
@@ -535,14 +561,157 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
   const searchVolume = post.metrics?.searchVolume || post.metrics?.formattedTraffic;
   const rank = post.metrics?.rank;
 
-  // Auto-play / pause video on hover
+  const sendYouTubeCommand = useCallback((func, args = []) => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(JSON.stringify({ event: "command", func, args }), "*");
+    } catch { }
+  }, []);
+
+  // Pre-warm nearby video cards well before hover so YouTube's initial HUD fades out cleanly before display
+  useEffect(() => {
+    if (!isVideo) return;
+    ensureYouTubePreconnect();
+    const node = cardRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setIsNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        setIsNearViewport(entry.isIntersecting);
+        if (entry.isIntersecting && mediaBoxRef.current) {
+          const rect = mediaBoxRef.current.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            setMediaBoxSize({ w: rect.width, h: rect.height });
+          }
+        }
+        if (!entry.isIntersecting && !isHoveredRef.current) {
+          if (ytFallbackTimerRef.current) {
+            clearTimeout(ytFallbackTimerRef.current);
+            ytFallbackTimerRef.current = null;
+          }
+          if (ytCleanTimerRef.current) {
+            clearTimeout(ytCleanTimerRef.current);
+            ytCleanTimerRef.current = null;
+          }
+          ytCleanRef.current = false;
+          ytHasPlayedRef.current = false;
+          setYtPlaying(false);
+        }
+      },
+      { rootMargin: "1000px 0px", threshold: 0 }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isVideo]);
+
+  // Keep player hidden behind thumbnail until YouTube's ~5s startup || HUD finishes fading, and loop via seekTo-only before end
+  useEffect(() => {
+    if (!videoId || (!isNearViewport && !isHovered)) return;
+    const onMessage = (event) => {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      try {
+        const data = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+        const info = data?.info;
+        if (
+          typeof info?.duration === "number" &&
+          typeof info?.currentTime === "number" &&
+          info.duration > 2 &&
+          info.currentTime >= info.duration - 0.45 &&
+          Date.now() - ytLoopLockRef.current > 1500
+        ) {
+          ytLoopLockRef.current = Date.now();
+          sendYouTubeCommand("seekTo", [0, true]);
+        }
+
+        const playerState =
+          data?.event === "onStateChange"
+            ? data.info
+            : info?.playerState;
+        if (typeof playerState === "number") {
+          if (playerState === 1) {
+            ytHasPlayedRef.current = true;
+            if (ytFallbackTimerRef.current) {
+              clearTimeout(ytFallbackTimerRef.current);
+              ytFallbackTimerRef.current = null;
+            }
+            if (ytCleanRef.current) {
+              setYtPlaying(true);
+            } else if (!ytCleanTimerRef.current) {
+              ytCleanTimerRef.current = setTimeout(() => {
+                ytCleanTimerRef.current = null;
+                ytCleanRef.current = true;
+                setYtPlaying(true);
+              }, 5000);
+            }
+          } else if (playerState === 0) {
+            if (ytCleanTimerRef.current) {
+              clearTimeout(ytCleanTimerRef.current);
+              ytCleanTimerRef.current = null;
+            }
+            ytCleanRef.current = false;
+            setYtPlaying(false);
+            sendYouTubeCommand("seekTo", [0, true]);
+            sendYouTubeCommand("playVideo");
+          } else if (playerState === 2 || playerState === -1) {
+            if (ytCleanTimerRef.current) {
+              clearTimeout(ytCleanTimerRef.current);
+              ytCleanTimerRef.current = null;
+            }
+            ytCleanRef.current = false;
+            setYtPlaying(false);
+          }
+        }
+      } catch { }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [videoId, isNearViewport, isHovered, sendYouTubeCommand]);
+
+  useEffect(() => () => {
+    if (ytFallbackTimerRef.current) clearTimeout(ytFallbackTimerRef.current);
+    if (ytCleanTimerRef.current) clearTimeout(ytCleanTimerRef.current);
+  }, []);
+
+  const handleCardMouseEnter = () => {
+    isHoveredRef.current = true;
+    setIsHovered(true);
+    if (mediaBoxRef.current) {
+      const r = mediaBoxRef.current.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setMediaBoxSize((prev) =>
+          Math.abs(prev.w - r.width) > 2 || Math.abs(prev.h - r.height) > 2
+            ? { w: r.width, h: r.height }
+            : prev
+        );
+      }
+    }
+    if ((isPexels || hasDirectVideo) && videoRef.current) {
+      videoRef.current.muted = true;
+      videoRef.current.play().catch(() => { });
+    }
+  };
+
+  const handleCardMouseLeave = () => {
+    isHoveredRef.current = false;
+    setIsHovered(false);
+    if ((isPexels || hasDirectVideo) && videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.muted = true;
+    }
+  };
+
+  // Keep HTML5 video state synced if mounted/updated after hover
   useEffect(() => {
     if ((!isPexels && !hasDirectVideo) || !videoRef.current) return;
     if (isHovered) {
-      videoRef.current.currentTime = 0;
+      videoRef.current.muted = true;
       videoRef.current.play().catch(() => { });
     } else {
       videoRef.current.pause();
+      videoRef.current.muted = true;
     }
   }, [isHovered, isPexels, hasDirectVideo]);
 
@@ -594,16 +763,22 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
   };
 
   const hasMedia = Boolean(imgSrc || isPexels || hasDirectVideo || videoId);
+  const ytScale = 0.56;
+  const ytHeightPx = Math.max(Math.round(mediaBoxSize.h / 0.5), mediaBoxSize.h > mediaBoxSize.w ? 920 : 360);
+  // True 16:9 desktop embed width prevents YouTube from switching to narrow/Shorts touch overlay
+  const ytWidthPx = Math.max(Math.round(mediaBoxSize.w / 0.5), Math.round(ytHeightPx * 1.78));
 
   return (
     <article
+      ref={cardRef}
       className="group relative flex flex-col w-full rounded-2xl bg-white dark:bg-[#161B22] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_3px_rgba(0,0,0,0.03)] hover:shadow-[0_12px_28px_rgba(0,0,0,0.08)] dark:hover:shadow-[0_12px_28px_rgba(0,0,0,0.4)] transition-all duration-200 overflow-hidden"
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
+      onMouseEnter={handleCardMouseEnter}
+      onMouseLeave={handleCardMouseLeave}
     >
       {/* 1. MEDIA PREVIEW (Pinterest style: Top of card, Exact Natural Size, Zero Cropping) */}
       {hasMedia ? (
         <div
+          ref={mediaBoxRef}
           className="relative w-full bg-neutral-100 dark:bg-neutral-900 cursor-pointer overflow-hidden"
           onClick={() => onOpenDetails(post)}
         >
@@ -612,9 +787,10 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
               ref={videoRef}
               src={isPexels ? post.video_url : directVideoUrl}
               poster={imgSrc}
-              muted={isMuted}
+              muted
               playsInline
               loop
+              preload={isNearViewport || isHovered ? "auto" : "metadata"}
               className="w-full h-auto block max-h-[750px] object-cover transition-transform duration-300 group-hover:scale-[1.01]"
             />
           ) : !imageFailed && imgSrc ? (
@@ -622,6 +798,16 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
               src={imgSrc}
               alt={post.title || ""}
               loading="lazy"
+              onLoad={() => {
+                const r = mediaBoxRef.current?.getBoundingClientRect();
+                if (r && r.width > 0 && r.height > 0) {
+                  setMediaBoxSize((prev) =>
+                    Math.abs(prev.w - r.width) > 2 || Math.abs(prev.h - r.height) > 2
+                      ? { w: r.width, h: r.height }
+                      : prev
+                  );
+                }
+              }}
               onError={handleImageError}
               className="w-full h-auto max-h-[650px] object-cover block transition-transform duration-300 group-hover:scale-[1.01]"
             />
@@ -639,63 +825,107 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
             </div>
           )}
 
-          {/* Pinterest-style Hover Overlay */}
-          <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none" />
-
-          {/* Top-Right: Quick Save / Bookmark Button */}
-          <div className="absolute top-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSave(post);
+          {/* Pre-warmed muted YouTube / YouTube Shorts player (auto-plays silently in viewport; reveals only after YouTube's startup || HUD fades) */}
+          {videoId && (isNearViewport || isHovered) && !isPexels && !hasDirectVideo && (
+            <iframe
+              ref={iframeRef}
+              src={`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=1&mute=1&controls=0&fs=0&modestbranding=1&rel=0&playsinline=1&iv_load_policy=3&cc_load_policy=0&disablekb=1${
+                typeof window !== "undefined" && window.location?.origin
+                  ? `&origin=${encodeURIComponent(window.location.origin)}`
+                  : ""
+              }`}
+              title={post.title || "Video preview"}
+              allow="autoplay; encrypted-media; picture-in-picture"
+              onLoad={() => {
+                try {
+                  iframeRef.current?.contentWindow?.postMessage(
+                    JSON.stringify({ event: "listening", id: videoId }),
+                    "*"
+                  );
+                } catch { }
+                if (ytFallbackTimerRef.current) clearTimeout(ytFallbackTimerRef.current);
+                ytFallbackTimerRef.current = setTimeout(() => {
+                  if (!ytHasPlayedRef.current) {
+                    ytCleanRef.current = true;
+                    setYtPlaying(true);
+                  }
+                }, 6500);
               }}
-              className={`h-8 px-3 rounded-full text-xs font-bold shadow-md backdrop-blur-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer ${isSaved
-                ? "bg-amber-500 text-white hover:bg-amber-600"
-                : "bg-white/95 hover:bg-white text-neutral-900 hover:text-black dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white"
-                }`}
-              title={isSaved ? "Saved to Inspiration Board" : "Bookmark idea"}
-            >
-              {isSaved ? (
-                <>
-                  <BookmarkCheck size={13} className="fill-current text-white" />
-                  <span>Saved</span>
-                </>
-              ) : (
-                <>
-                  <Bookmark size={13} />
-                  <span>Save</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          {/* Top-Left: Platform Tag (Discrete Pill on Hover) */}
-          <div className="absolute top-2.5 left-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-            <div className="h-7 px-2.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[11px] font-medium flex items-center gap-1.5 shadow-sm pointer-events-none">
-              {platformMeta.iconSvg ? (
-                <img src={platformMeta.iconSvg} alt="" className="w-3.5 h-3.5 object-contain" />
-              ) : null}
-              <span>{platformMeta.name}</span>
-            </div>
-          </div>
-
-          {/* Bottom-Right: External Link Button */}
-          {post.source_url && (
-            <div className="absolute bottom-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-              <button
-                type="button"
-                onClick={handleOpenSource}
-                className="p-2 rounded-full bg-white/95 hover:bg-white text-neutral-900 dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white shadow-md backdrop-blur-md transition-all active:scale-95 cursor-pointer"
-                title={`Open on ${getHost(post.source_url)}`}
-              >
-                <ArrowUpRight size={14} />
-              </button>
-            </div>
+              style={{
+                width: `${ytWidthPx}px`,
+                height: `${ytHeightPx}px`,
+                top: "50%",
+                left: "50%",
+                transform: `translate(-50%, -50%) scale(${ytScale})`,
+                transformOrigin: "center center",
+              }}
+              className={`absolute border-0 pointer-events-none transition-opacity duration-150 ${
+                isHovered && ytPlaying ? "opacity-100" : "opacity-0"
+              }`}
+            />
           )}
 
-          {/* Video Type Chip */}
-          {isYouTubeShort ? (
+          {/* Hide all overlays/icons/controls when hovering a video card so only clean video plays */}
+          {!isVideo && (
+            <>
+              <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none" />
+
+              {/* Top-Right: Quick Save / Bookmark Button */}
+              <div className="absolute top-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSave(post);
+                  }}
+                  className={`h-8 px-3 rounded-full text-xs font-bold shadow-md backdrop-blur-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer ${isSaved
+                    ? "bg-amber-500 text-white hover:bg-amber-600"
+                    : "bg-white/95 hover:bg-white text-neutral-900 hover:text-black dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white"
+                    }`}
+                  title={isSaved ? "Saved to Inspiration Board" : "Bookmark idea"}
+                >
+                  {isSaved ? (
+                    <>
+                      <BookmarkCheck size={13} className="fill-current text-white" />
+                      <span>Saved</span>
+                    </>
+                  ) : (
+                    <>
+                      <Bookmark size={13} />
+                      <span>Save</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Top-Left: Platform Tag (Discrete Pill on Hover) */}
+              <div className="absolute top-2.5 left-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                <div className="h-7 px-2.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[11px] font-medium flex items-center gap-1.5 shadow-sm pointer-events-none">
+                  {platformMeta.iconSvg ? (
+                    <img src={platformMeta.iconSvg} alt="" className="w-3.5 h-3.5 object-contain" />
+                  ) : null}
+                  <span>{platformMeta.name}</span>
+                </div>
+              </div>
+
+              {/* Bottom-Right: External Link Button */}
+              {post.source_url && (
+                <div className="absolute bottom-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                  <button
+                    type="button"
+                    onClick={handleOpenSource}
+                    className="p-2 rounded-full bg-white/95 hover:bg-white text-neutral-900 dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white shadow-md backdrop-blur-md transition-all active:scale-95 cursor-pointer"
+                    title={`Open on ${getHost(post.source_url)}`}
+                  >
+                    <ArrowUpRight size={14} />
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Static Video Type Chip (hidden on hover so only clean video plays) */}
+          {!isHovered && (isYouTubeShort ? (
             <div className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-red-600/90 backdrop-blur-md text-white text-[10px] font-semibold flex items-center gap-1 shadow-sm pointer-events-none">
               <img src="/icons/youtube-color-icon.svg" alt="" className="w-3 h-3 object-contain" />
               <span>YouTube Short</span>
@@ -705,22 +935,7 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
               <Play size={9} className="fill-current text-white" />
               <span>{isReel ? "Short / Reel" : "Video"}</span>
             </div>
-          )}
-
-          {/* Video Sound Toggle */}
-          {(isPexels || hasDirectVideo) && isHovered && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsMuted(!isMuted);
-              }}
-              className="absolute bottom-2.5 left-20 p-1.5 rounded-full bg-black/70 hover:bg-black text-white/90 hover:text-white border border-white/20 transition-transform hover:scale-110"
-              title={isMuted ? "Unmute" : "Mute"}
-            >
-              {isMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-            </button>
-          )}
+          ))}
         </div>
       ) : post.source_platform === "google_trends" ? (
         /* Google Trends Search Surge */
@@ -1992,6 +2207,7 @@ export default function TrendFeedPage() {
   // Feed State
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [resettingFeed, setResettingFeed] = useState(false);
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [error, setError] = useState("");
 
@@ -2133,6 +2349,9 @@ export default function TrendFeedPage() {
   const cursorRef = useRef(null);
   const seenRef = useRef(new Set());
   const loadRequestIdRef = useRef(0);
+  const refreshSeedRef = useRef(
+    Math.floor(((Date.now() % 1000000) + Math.random() * 1000)) || 1
+  );
 
   // Stable refs to eliminate infinite re-render loops in loadPage and effects
   const recentDbSearchesRef = useRef(recentDbSearches);
@@ -2189,7 +2408,12 @@ export default function TrendFeedPage() {
   // Load localStorage state & First-time visit onboarding
   useEffect(() => {
     try {
-      seenRef.current = new Set(JSON.parse(localStorage.getItem(seenStorageKey) || "[]"));
+      const storedSeen = JSON.parse(localStorage.getItem(seenStorageKey) || "[]");
+      const cleanSeen = Array.isArray(storedSeen)
+        ? storedSeen.filter((s) => s && !String(s).startsWith("http") && String(s).length <= 80).slice(-MAX_SEEN_IDS)
+        : [];
+      seenRef.current = new Set(cleanSeen);
+      localStorage.setItem(seenStorageKey, JSON.stringify(cleanSeen));
     } catch {
       seenRef.current = new Set();
     }
@@ -2227,6 +2451,18 @@ export default function TrendFeedPage() {
   // Load user's saved trend preferences & search history strictly for this specific user from Supabase DB
   useEffect(() => {
     let isMounted = true;
+    let onboardingTimer = null;
+
+    const scheduleOnboarding = () => {
+      if (!isMounted || onboardingTriggeredRef.current) return;
+      if (onboardingTimer) clearTimeout(onboardingTimer);
+      onboardingTimer = setTimeout(() => {
+        if (!isMounted || onboardingTriggeredRef.current) return;
+        onboardingTriggeredRef.current = true;
+        setInterestModalMode("onboarding");
+        setShowInterestModal(true);
+      }, 250);
+    };
 
     async function loadDbPreferences() {
       try {
@@ -2271,39 +2507,26 @@ export default function TrendFeedPage() {
         } else {
           // DB ME USKA INTEREST KHALI H: Clean slate strictly for this user
           setSelectedTopicIds([]);
+          selectedTopicIdsRef.current = [];
           setProfile(emptyProfile());
           setDraftProfile(emptyProfile());
+          profileRef.current = emptyProfile();
           const searches = Array.isArray(dbPrefs?.recentSearches) ? sanitizeRecentSearches(dbPrefs.recentSearches) : [];
           setRecentDbSearches(searches);
+          recentDbSearchesRef.current = searches;
           try {
             localStorage.removeItem(onboardingStorageKey);
             localStorage.removeItem(profileStorageKey);
           } catch { }
 
-          if (!onboardingTriggeredRef.current) {
-            onboardingTriggeredRef.current = true;
-            const timer = setTimeout(() => {
-              if (isMounted) {
-                setInterestModalMode("onboarding");
-                setShowInterestModal(true);
-              }
-            }, 300);
-            return () => clearTimeout(timer);
-          }
+          scheduleOnboarding();
           loadPage({ reset: true, overrideProfile: emptyProfile() });
         }
       } catch (err) {
         // Fallback to per-user localStorage check if network / auth fails
         const userLocalOnboarded = localStorage.getItem(onboardingStorageKey);
-        if (userLocalOnboarded !== "true" && !onboardingTriggeredRef.current) {
-          onboardingTriggeredRef.current = true;
-          const timer = setTimeout(() => {
-            if (isMounted) {
-              setInterestModalMode("onboarding");
-              setShowInterestModal(true);
-            }
-          }, 300);
-          return () => clearTimeout(timer);
+        if (userLocalOnboarded !== "true") {
+          scheduleOnboarding();
         }
       }
     }
@@ -2314,21 +2537,15 @@ export default function TrendFeedPage() {
       } else {
         // Anonymous visitor first-time check
         const anonOnboarded = localStorage.getItem(onboardingStorageKey);
-        if (anonOnboarded !== "true" && !onboardingTriggeredRef.current) {
-          onboardingTriggeredRef.current = true;
-          const timer = setTimeout(() => {
-            if (isMounted) {
-              setInterestModalMode("onboarding");
-              setShowInterestModal(true);
-            }
-          }, 300);
-          return () => clearTimeout(timer);
+        if (anonOnboarded !== "true") {
+          scheduleOnboarding();
         }
       }
     }
 
     return () => {
       isMounted = false;
+      if (onboardingTimer) clearTimeout(onboardingTimer);
     };
   }, [user?.userId, user?.email, authLoading, profileStorageKey, onboardingStorageKey]);
 
@@ -2461,11 +2678,18 @@ export default function TrendFeedPage() {
 
   const rememberSeen = useCallback(
     (posts) => {
-      const seen = seenRef.current;
+      const seen = new Set(
+        Array.from(seenRef.current).filter((item) => item && !String(item).startsWith("http") && String(item).length <= 80)
+      );
       posts.forEach((post) => {
-        if (post?.id) seen.add(String(post.id));
+        const idStr = post?.id ? String(post.id) : "";
+        if (idStr && !idStr.startsWith("http") && idStr.length <= 80) {
+          seen.add(idStr);
+        }
         const cKey = getClientPostKey(post);
-        if (cKey) seen.add(cKey);
+        if (cKey && !cKey.startsWith("http") && cKey.length <= 80) {
+          seen.add(cKey);
+        }
       });
       const trimmed = Array.from(seen).slice(-MAX_SEEN_IDS);
       seenRef.current = new Set(trimmed);
@@ -2520,6 +2744,10 @@ export default function TrendFeedPage() {
           .filter(Boolean)
           .join(",");
 
+        const compactSeen = Array.from(seenRef.current)
+          .filter((item) => item && !String(item).startsWith("http") && String(item).length <= 80)
+          .slice(-60);
+
         const params = {
           limit: PAGE_SIZE,
           page: targetPage,
@@ -2528,7 +2756,8 @@ export default function TrendFeedPage() {
           category: activeNiche,
           region: activeRegion,
           search: activeSearch || undefined,
-          seen: Array.from(seenRef.current).slice(-20).join(",") || undefined,
+          seed: refreshSeedRef.current || undefined,
+          seen: compactSeen.join(",") || undefined,
         };
 
         if (!activeSearch) {
@@ -2622,7 +2851,8 @@ export default function TrendFeedPage() {
     selectedTopicFilterRef.current = null;
     pageRef.current = 1;
     cursorRef.current = null;
-    seenRef.current = new Set();
+    refreshSeedRef.current =
+      ((refreshSeedRef.current || 1) + 1 + Math.floor(Math.random() * 97)) % 1000000 || 1;
     setItems([]);
     loadPage({ reset: true, overrideSearch: "", overrideTopic: null });
   }, [loadPage]);
@@ -2748,6 +2978,87 @@ export default function TrendFeedPage() {
     setItems([]);
     loadPage({ reset: true, overrideFormat: "all", overrideTopic: null, overrideSearch: "" });
   }, [loadPage]);
+
+  // Reset all user interest topics, searches, tuning, and reload clean general trend feed
+  const handleResetFeed = useCallback(async () => {
+    if (resettingFeed) return;
+    setResettingFeed(true);
+    try {
+      if (user?.userId || user?.id || user?.email) {
+        try {
+          await apiClient.delete("/api/trends/preferences");
+        } catch (err) {
+          console.warn("[TREND-FEED] Could not reset preferences in database:", err?.message);
+        }
+      }
+
+      try {
+        localStorage.removeItem(profileStorageKey);
+        localStorage.removeItem(onboardingStorageKey);
+        localStorage.removeItem(dismissedSuggestionsStorageKey);
+        localStorage.removeItem(seenStorageKey);
+      } catch { }
+
+      const freshProfile = emptyProfile();
+      setSelectedTopicIds([]);
+      selectedTopicIdsRef.current = [];
+      setRecentDbSearches([]);
+      recentDbSearchesRef.current = [];
+      setProfile(freshProfile);
+      setDraftProfile(freshProfile);
+      profileRef.current = freshProfile;
+      setDismissedSuggestions(new Set());
+      dismissedSuggestionsRef.current = new Set();
+      setActiveTunedFilter(null);
+      activeTunedFilterRef.current = null;
+      setSelectedTopicFilter(null);
+      selectedTopicFilterRef.current = null;
+      setSearchQuery("");
+      setDebouncedSearch("");
+      debouncedSearchRef.current = "";
+      setSelectedFormat("all");
+      selectedFormatRef.current = "all";
+      setSelectedNiche("all");
+      selectedNicheRef.current = "all";
+      setFeedMode("personalized");
+      feedModeRef.current = "personalized";
+      onboardingTriggeredRef.current = false;
+
+      seenRef.current = new Set();
+      pageRef.current = 1;
+      cursorRef.current = null;
+      refreshSeedRef.current =
+        ((refreshSeedRef.current || 1) + 1 + Math.floor(Math.random() * 97)) % 1000000 || 1;
+      setItems([]);
+
+      // Immediately open the topic onboarding modal so user can pick fresh interests right after reset
+      onboardingTriggeredRef.current = true;
+      setInterestModalMode("onboarding");
+      setShowInterestModal(true);
+
+      toast.success("All interest topics reset!");
+      await loadPage({
+        reset: true,
+        overrideProfile: freshProfile,
+        overrideTopic: null,
+        overrideSearch: "",
+        overrideFormat: "all",
+        overrideMode: "personalized",
+      });
+    } finally {
+      setResettingFeed(false);
+    }
+  }, [
+    resettingFeed,
+    user?.userId,
+    user?.id,
+    user?.email,
+    profileStorageKey,
+    onboardingStorageKey,
+    dismissedSuggestionsStorageKey,
+    seenStorageKey,
+    loadPage,
+  ]);
 
   const handleSaveInterests = async (nextSelectedTopicIds = selectedTopicIds, updatedProfile = draftProfile) => {
     const isTuneModal = interestModalMode === "tune";
@@ -3081,7 +3392,8 @@ export default function TrendFeedPage() {
         <button
           type="button"
           onClick={() => {
-            seenRef.current.clear();
+            refreshSeedRef.current =
+              ((refreshSeedRef.current || 1) + 1 + Math.floor(Math.random() * 97)) % 1000000 || 1;
             pageRef.current = 1;
             cursorRef.current = null;
             loadPage({ reset: true });
@@ -3227,9 +3539,10 @@ export default function TrendFeedPage() {
         </div>
 
         {/* 2B. USER'S CURATED & SEARCHED TOPICS RAIL */}
-        {(totalTopicsCount > 0 || Boolean(debouncedSearch) || Boolean(activeTunedFilter)) && (
+        {(totalTopicsCount > 0 || Boolean(profile?.interests?.trim()) || Boolean(profile?.work?.trim()) || Boolean(debouncedSearch) || Boolean(activeTunedFilter)) && (
           <div className="rounded-xl bg-white/95 dark:bg-[#161B22]/95 backdrop-blur-md border border-black/[0.07] dark:border-white/[0.08] shadow-xs px-2.5 sm:px-3 py-1.5 mb-2 sm:mb-2.5">
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1 min-w-0">
               {/* All Topics Combined Pill */}
               <button
                 type="button"
@@ -3356,6 +3669,21 @@ export default function TrendFeedPage() {
                   </div>
                 );
               })}
+              </div>
+
+              {/* Distinct Reset Feed Button pinned on right side of Topics Rail */}
+              <div className="flex items-center gap-2 flex-shrink-0 pl-1.5 border-l border-black/[0.07] dark:border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={handleResetFeed}
+                  disabled={loading || resettingFeed}
+                  className="h-7 px-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/35 border border-rose-200/80 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white hover:border-rose-500 dark:hover:bg-rose-600 dark:hover:text-white text-[11px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-all disabled:opacity-50 cursor-pointer shadow-2xs"
+                  title="Clear all saved interest topics & reset feed"
+                >
+                  <Trash2 size={11} className={resettingFeed ? "animate-pulse" : ""} />
+                  <span>{resettingFeed ? "Resetting..." : "Reset Feed"}</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
