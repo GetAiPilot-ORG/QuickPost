@@ -41,6 +41,16 @@ function formatNumber(value) {
   return Number.isFinite(number) ? number.toLocaleString() : "0";
 }
 
+function resolveTotalViews(health, videos = []) {
+  const channelViews = Number(health?.statistics?.viewCount || 0);
+  const safeChannelViews = Number.isFinite(channelViews) && channelViews >= 0 ? channelViews : 0;
+  const videoViewsSum = (Array.isArray(videos) ? videos : []).reduce((sum, video) => {
+    const views = Number(video?.views || 0);
+    return sum + (Number.isFinite(views) && views > 0 ? views : 0);
+  }, 0);
+  return Math.max(safeChannelViews, videoViewsSum);
+}
+
 function formatDate(value) {
   if (!value) return "-";
   return new Date(value).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
@@ -256,6 +266,7 @@ export default function YouTubeManagerPage() {
 
   const latestVideo = allVideos[0];
   const topVideo = [...allVideos].sort((a, b) => Number(b.views || 0) - Number(a.views || 0))[0];
+  const totalViews = resolveTotalViews(health, allVideos);
   const status = statusCopy(health?.capabilities?.longUploadsStatus);
   const StatusIcon = status.icon;
   const requiredActions = health?.requiredActions || active?.requiredActions || [];
@@ -393,7 +404,7 @@ export default function YouTubeManagerPage() {
                           <span style={{ minWidth: 0 }}>
                             <strong style={{ display: "block", fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{account.username || "YouTube channel"}</strong>
                             <span style={{ color: "var(--slate)", fontSize: 11, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", display: "block" }}>
-                              {formatNumber(account.youtube?.statistics?.subscriberCount)} subscribers · {formatNumber(account.youtube?.statistics?.videoCount)} videos · {formatNumber(account.youtube?.statistics?.viewCount)} views
+                              {formatNumber(account.youtube?.statistics?.subscriberCount)} subscribers · {formatNumber(account.youtube?.statistics?.videoCount)} videos · {formatNumber(resolveTotalViews(account.youtube, account.videos))} views
                             </span>
                           </span>
                           <span style={{ borderRadius: 999, background: accountStatus.bg, color: accountStatus.color, padding: "5px 8px", fontSize: 11, fontWeight: 850, whiteSpace: "nowrap" }}>{accountStatus.label}</span>
@@ -511,7 +522,7 @@ export default function YouTubeManagerPage() {
             <strong style={{ display: "block", fontSize: 40, marginTop: 6 }}>{formatNumber(health?.statistics?.subscriberCount)}</strong>
             <div style={{ borderTop: "1px solid rgba(20,20,19,0.12)", marginTop: 28, paddingTop: 18, display: "grid", gap: 14 }}>
               <strong>Summary</strong>
-              <div style={{ display: "flex", justifyContent: "space-between" }}><span>Views</span><span>{formatNumber(health?.statistics?.viewCount)}</span></div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}><span>Views</span><span>{formatNumber(totalViews)}</span></div>
               <div style={{ display: "flex", justifyContent: "space-between" }}><span>Videos</span><span>{formatNumber(health?.statistics?.videoCount)}</span></div>
             </div>
             <div style={{ borderTop: "1px solid rgba(20,20,19,0.12)", marginTop: 22, paddingTop: 18 }}>
@@ -531,13 +542,22 @@ export default function YouTubeManagerPage() {
       {activeTab === "Analytics" && (
         <section style={{ marginTop: 24, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 14 }}>
           {[
-            ["Subscribers", health?.statistics?.subscriberCount],
-            ["Total views", health?.statistics?.viewCount],
-            ["Videos", health?.statistics?.videoCount],
-            ["Top video views", topVideo?.views],
-          ].map(([label, value]) => (
+            ["Subscribers", health?.statistics?.subscriberCount, null],
+            [
+              "Total views",
+              totalViews,
+              health?.statistics?.viewsReconciled || totalViews > Number(health?.statistics?.rawViewCount ?? health?.statistics?.viewCount ?? 0)
+                ? "YouTube's channel-level total lags behind per-video views or excludes non-public videos, so synced video views are used here."
+                : null,
+            ],
+            ["Videos", health?.statistics?.videoCount, null],
+            ["Top video views", topVideo?.views, null],
+          ].map(([label, value, helpText]) => (
             <div key={label} style={{ ...panel, padding: 18 }}>
-              <p style={{ margin: 0, color: "var(--slate)", fontSize: 12, fontWeight: 850, textTransform: "uppercase" }}>{label}</p>
+              <p style={{ margin: 0, color: "var(--slate)", fontSize: 12, fontWeight: 850, textTransform: "uppercase", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                {label}
+                {helpText && <InfoHelp text={helpText} />}
+              </p>
               <strong style={{ display: "block", fontSize: 30, marginTop: 10 }}>{formatNumber(value)}</strong>
             </div>
           ))}

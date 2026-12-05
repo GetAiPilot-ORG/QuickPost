@@ -51,9 +51,10 @@ function inboxCacheKey(userIds) {
 
 function conversationsCacheKey(userId, query = {}) {
   const platform = query.platform || 'all';
+  const accountId = query.accountId || 'all';
   const limit = query.limit || 50;
   const cursor = query.cursor || 'root';
-  return `inbox:convs:${userId}:${platform}:${limit}:${cursor}`;
+  return `inbox:convs:${userId}:${platform}:${accountId}:${limit}:${cursor}`;
 }
 
 function threadCacheKey(userId, conversationId, query = {}) {
@@ -96,7 +97,10 @@ export async function invalidateInboxCache(userIds) {
   try {
     const redis = getInboxRedis();
     if (!redis) return;
-    const list = Array.isArray(userIds) ? userIds : [userIds];
+    const list = [...new Set((Array.isArray(userIds) ? userIds : [userIds]).filter(Boolean))];
+    if (list.length > 1) {
+      await redis.del(inboxCacheKey(list));
+    }
     for (const uid of list) {
       await redis.del(inboxCacheKey([uid]));
       await redis.del(`inbox:instapilot:convs:${uid}`);

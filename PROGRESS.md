@@ -1,3 +1,10 @@
+## 2026-12-03 — Fixed ES256 Supabase JWT `invalid algorithm` error in `authenticateUser`
+- Asymmetric JWKS Support: Supabase Auth ab `ES256` (EC P-256) JWTs issue karta hai; `verifyTokenLocally` pehle sirf symmetric `HS256` secrets try karta tha jisse fallback par `invalid algorithm` spam hota tha. Ab `.well-known/jwks.json` cache karke `ES256`/`RS256`/`PS256`/`EdDSA` + `HS256` sabhi verify hote hain, saath hi 60s token cache aur `ipv4first` DNS order add kiya.
+
+## 2026-12-03 — Added "Reset Feed" button to reset all user interest topics & personalization
+- Full DB & Cache Reset (`resetUserTrendPreferences`): `DELETE /api/trends/preferences` ab Supabase Auth `user_metadata.trend_preferences` ke saath `user_trend_preferences` aur `user_trend_searches` tables se bhi user ke records delete karta hai aur in-memory caches clear karta hai taaki purane searched topics wapas resurrect na hon.
+- Trend Page Reset Feed Button: Topics rail ke right edge par distinct soft-rose `Reset Feed` button (`Trash2` icon) place kiya (`handleResetFeed`) — Refresh button se visually aur position-wise alag — jo DB preferences, localStorage keys, topic pills, tuned filters aur seen history reset karke immediately interest topic onboarding modal open karta hai; `loadDbPreferences` me `scheduleOnboarding` timer cleanup/StrictMode race bhi fix kiya.
+
 ## 2026-11-23 — Removed topic count from "All My Topics" button on topic rail
 - Clean Topic Rail Header: Topics rail ke leading button se counting number `(5)` remove kiya; ab button strictly clean text `All My Topics` render karta hai bina kisi bracketed count ke.
 
@@ -124,9 +131,6 @@
 - Added "YouTube Shorts" format tab (`/icons/youtube-color-icon.svg`), `type=shorts` filtering in `trendFeed.js`, and distinct red `YouTube Short` badge on feed cards.
 - Integrated vertical 9:16 Shorts player in `TrendDetailsBottomSheet` with direct "Watch on YouTube Shorts ↗" button and one-click Composer "Use Idea" integration.
 
-## 2026-11-20 — Made Tune feed modal keywords & country filtering fully workable
-- Tuned modal keywords (creator role, custom keywords, preferred formats) now dynamically generate first-class topic objects, taking top priority in external fetches (YouTube, Pinterest, Bluesky, Unsplash, Pexels) and feed ranking.
-- Country filter in header now triggers immediate reset, instant ticker refresh (`loadHotTopics`), and drives live regional trends across Google Trends, YouTube popular charts, news, and Pinterest.
-- Formatted Tune modal input labels to regular sentence casing and font weight, and removed top badge when in tune mode.
+
 
 

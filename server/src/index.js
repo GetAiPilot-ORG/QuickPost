@@ -1,4 +1,11 @@
+import dns from 'dns';
 import express from 'express';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes without setDefaultResultOrder
+}
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
