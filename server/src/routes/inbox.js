@@ -104,6 +104,7 @@ export async function invalidateInboxCache(userIds) {
     for (const uid of list) {
       await redis.del(inboxCacheKey([uid]));
       await redis.del(`inbox:instapilot:convs:${uid}`);
+      await redis.del(`inbox:instapilot:convs:v2:${uid}`);
       await invalidateConversationCache(uid);
     }
   } catch {}

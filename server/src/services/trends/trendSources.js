@@ -252,28 +252,41 @@ export async function fetchYouTubeTrends({ region = "IN", category = "all", quer
         });
         const vResults = sRes.data?.video_results || [];
         if (vResults.length > 0) {
-          const serpNormalized = vResults.slice(0, maxResults).map((vr, index) => {
+          const candidates = vResults.slice(0, maxResults).map((vr, index) => {
             const vIdMatch = vr.link?.match(/(?:shorts\/|v=)([\w-]{11})/i);
             const videoId = vIdMatch?.[1] || vr.id || `serp_v_${index}`;
-            const channelName = vr.channel?.name || "YouTube Creator";
-            const cleanTitle = vr.title || "Trending Video";
-            const views = vr.views ? Number.parseInt(String(vr.views).replace(/[^0-9]/g, ""), 10) : 50000;
+            const parsedViews = vr.views ? parseNumericViews(vr.views) : null;
+            return { vr, videoId, parsedViews };
+          });
+          const detailsMap = await hydrateYouTubeVideoDetails(candidates.map((c) => c.videoId));
+
+          const serpNormalized = candidates.map(({ vr, videoId, parsedViews }) => {
+            const detail = detailsMap.get(videoId);
+            const channelName = detail?.channelTitle || vr.channel?.name || "YouTube";
+            const cleanTitle = detail?.title || vr.title || "Trending Video";
+            const views = detail?.viewCount ?? parsedViews ?? null;
+            const likes = detail?.likeCount ?? null;
+            const comments = detail?.commentCount ?? null;
             return {
               id: `yt_${videoId}`,
               source_platform: "youtube",
               source_url: vr.link || `https://www.youtube.com/watch?v=${videoId}`,
               embed_html: `<iframe src="https://www.youtube.com/embed/${videoId}" title="${cleanTitle.replace(/"/g, "&quot;")}" allowfullscreen></iframe>`,
-              thumbnail_url: vr.thumbnail?.static || vr.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              thumbnail_url: detail?.thumbnailUrl || vr.thumbnail?.static || vr.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
               caption: `${cleanTitle}\n\nBy ${channelName} • ${vr.description || ""}`,
               title: cleanTitle,
               creator: channelName,
               content_type: "video",
               region: regionCode,
               country: regionCode,
-              engagement_score: views + 10000,
-              metrics: { views, likes: Math.floor(views * 0.05), comments: Math.floor(views * 0.01) },
+              engagement_score: (views || 0) + (likes || 0) * 2 + (comments || 0) * 3,
+              metrics: {
+                ...(views !== null ? { views, viewCount: views } : {}),
+                ...(likes !== null ? { likes, likeCount: likes } : {}),
+                ...(comments !== null ? { comments, commentCount: comments } : {}),
+              },
               niche_tags: [category, `region:${regionCode}`],
-              published_at: new Date().toISOString(),
+              published_at: detail?.publishedAt || new Date().toISOString(),
               ingested_at: new Date().toISOString(),
             };
           });
@@ -289,14 +302,14 @@ export async function fetchYouTubeTrends({ region = "IN", category = "all", quer
 }
 
 // -----------------------------------------------------------------------------
-// 1C. DIRECT YOUTUBE EXTRACTION (Fast, Zero-Quota Scraper for Shorts & Videos)
+// 1C. DIRECT YOUTUBE EXTRACTION (Zero-Quota Search + Real API Hydration)
 // -----------------------------------------------------------------------------
 export function parseNumericViews(viewsStr) {
-  if (!viewsStr) return 25000;
+  if (!viewsStr) return null;
   const s = String(viewsStr).toLowerCase().trim();
   const raw = s.replace(/[^0-9.]/g, "");
   const num = parseFloat(raw);
-  if (isNaN(num)) return 25000;
+  if (!Number.isFinite(num)) return null;
   if (s.includes("b") || s.includes("billion")) return Math.round(num * 1000000000);
   if (s.includes("m") || s.includes("million")) return Math.round(num * 1000000);
   if (s.includes("k") || s.includes("thousand") || s.includes("lakh") || s.includes("crore")) {
@@ -305,6 +318,57 @@ export function parseNumericViews(viewsStr) {
     return Math.round(num * 1000);
   }
   return Math.round(num);
+}
+
+function formatCompactViewsLabel(views) {
+  if (!Number.isFinite(views) || views <= 0) return null;
+  if (views >= 1_000_000) return `${(views / 1_000_000).toFixed(1).replace(/\.0$/, "")}M views`;
+  if (views >= 1_000) return `${(views / 1_000).toFixed(1).replace(/\.0$/, "")}K views`;
+  return `${views.toLocaleString()} views`;
+}
+
+export async function hydrateYouTubeVideoDetails(videoIds = [], options = {}) {
+  const apiKey = options.apiKey ?? process.env.YOUTUBE_DATA_API_KEY;
+  const httpGet = options.httpGet ?? axios.get;
+  const uniqueIds = [...new Set((videoIds || []).map((id) => String(id || "").trim()).filter((id) => /^[\w-]{11}$/.test(id)))];
+  const detailsMap = new Map();
+  if (!apiKey || uniqueIds.length === 0) return detailsMap;
+
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    const batch = uniqueIds.slice(i, i + 50);
+    try {
+      const res = await httpGet("https://www.googleapis.com/youtube/v3/videos", {
+        params: {
+          part: "snippet,statistics,contentDetails",
+          id: batch.join(","),
+          key: apiKey,
+        },
+        timeout: 8000,
+      });
+      for (const video of res?.data?.items || []) {
+        const viewCount = Number.parseInt(video.statistics?.viewCount ?? "", 10);
+        const likeCount = Number.parseInt(video.statistics?.likeCount ?? "", 10);
+        const commentCount = Number.parseInt(video.statistics?.commentCount ?? "", 10);
+        const thumbs = video.snippet?.thumbnails || {};
+        detailsMap.set(video.id, {
+          title: video.snippet?.title || null,
+          description: video.snippet?.description || "",
+          channelTitle: video.snippet?.channelTitle || null,
+          channelId: video.snippet?.channelId || null,
+          publishedAt: video.snippet?.publishedAt || null,
+          thumbnailUrl: thumbs.maxres?.url || thumbs.high?.url || thumbs.medium?.url || thumbs.default?.url || null,
+          duration: video.contentDetails?.duration || "",
+          viewCount: Number.isFinite(viewCount) ? viewCount : null,
+          likeCount: Number.isFinite(likeCount) ? likeCount : null,
+          commentCount: Number.isFinite(commentCount) ? commentCount : null,
+        });
+      }
+    } catch (err) {
+      console.warn("[TREND-SOURCES] YouTube videos.list hydration notice:", err?.response?.data?.error?.message || err?.message);
+    }
+  }
+
+  return detailsMap;
 }
 
 export async function fetchYouTubeDirectShorts({ query = "", region = "IN", maxResults = 25 } = {}) {
@@ -395,16 +459,39 @@ export async function fetchYouTubeDirectShorts({ query = "", region = "IN", maxR
   }
   walk(data);
 
-  // Filter out low-reach/dead uploads (< 20k views) if higher-reach items are available
-  const highReach = shorts.filter((s) => s.numericViews >= 20000);
-  const pool = highReach.length >= 5 ? highReach : shorts;
+  const detailsMap = await hydrateYouTubeVideoDetails(shorts.map((s) => s.videoId));
 
-  // STRICTLY SORT BY REACH / VIEWS DESCENDING (highest trending reach on top!)
-  pool.sort((a, b) => b.numericViews - a.numericViews);
+  const hydratedShorts = shorts.map((s) => {
+    const detail = detailsMap.get(s.videoId);
+    const views = detail?.viewCount ?? s.numericViews ?? null;
+    const likes = detail?.likeCount ?? null;
+    const comments = detail?.commentCount ?? null;
+    const title = detail?.title || s.title;
+    const channelName = detail?.channelTitle || "YouTube";
+    const formattedViews = formatCompactViewsLabel(views) || s.viewsStr || null;
+    return {
+      ...s,
+      detail,
+      views,
+      likes,
+      comments,
+      title,
+      channelName,
+      formattedViews,
+    };
+  });
+
+  // Filter out low-reach uploads (< 20k views) if higher-reach items are available
+  const highReach = hydratedShorts.filter((s) => (s.views || 0) >= 20000);
+  const pool = highReach.length >= 5 ? highReach : hydratedShorts;
+
+  // STRICTLY SORT BY REAL REACH / VIEWS DESCENDING (highest trending reach on top!)
+  pool.sort((a, b) => (b.views || 0) - (a.views || 0));
 
   return pool.slice(0, maxResults).map((s) => {
-    const views = s.numericViews;
-    const likes = Math.max(Math.round(views * 0.058), 1200);
+    const views = s.views;
+    const likes = s.likes;
+    const comments = s.comments;
     const cleanTitle = s.title.replace(/"/g, "&quot;");
 
     return {
@@ -413,27 +500,26 @@ export async function fetchYouTubeDirectShorts({ query = "", region = "IN", maxR
       source_url: `https://www.youtube.com/shorts/${s.videoId}`,
       video_id: s.videoId,
       embed_html: `<iframe src="https://www.youtube-nocookie.com/embed/${s.videoId}?autoplay=1&loop=1" title="${cleanTitle}" allowfullscreen></iframe>`,
-      thumbnail_url: s.thumb,
-      full_image_url: `https://i.ytimg.com/vi/${s.videoId}/maxresdefault.jpg`,
+      thumbnail_url: s.detail?.thumbnailUrl || s.thumb,
+      full_image_url: s.detail?.thumbnailUrl || `https://i.ytimg.com/vi/${s.videoId}/maxresdefault.jpg`,
       title: s.title,
-      caption: `⚡ Trending YouTube Short (${s.viewsStr})\n\n${s.title}\n\nWatch on YouTube Shorts: https://www.youtube.com/shorts/${s.videoId}`,
-      creator: cleanQuery || "YouTube Creator",
+      caption: `⚡ Trending YouTube Short by ${s.channelName}${s.formattedViews ? ` (${s.formattedViews})` : ""}\n\n${s.title}\n\nWatch on YouTube Shorts: https://www.youtube.com/shorts/${s.videoId}`,
+      creator: s.channelName,
       content_type: "short",
       media_type: "video",
       is_short: true,
       region: regionCode,
       country: regionCode,
-      engagement_score: Math.round(views * 0.5 + likes * 2),
+      engagement_score: Math.round((views || 0) * 0.5 + (likes || 0) * 2 + (comments || 0) * 3),
       metrics: {
-        views,
-        viewCount: views,
-        likes,
-        likeCount: likes,
-        formattedViews: s.viewsStr,
+        ...(views !== null ? { views, viewCount: views } : {}),
+        ...(likes !== null ? { likes, likeCount: likes } : {}),
+        ...(comments !== null ? { comments, commentCount: comments } : {}),
+        ...(s.formattedViews ? { formattedViews: s.formattedViews } : {}),
         platform: "YouTube Shorts",
       },
       niche_tags: ["shorts", "reel", "youtube_shorts", `region:${regionCode}`, cleanQuery].filter(Boolean),
-      published_at: new Date(Date.now() - 3600000).toISOString(),
+      published_at: s.detail?.publishedAt || new Date(Date.now() - 3600000).toISOString(),
       ingested_at: new Date().toISOString(),
     };
   });
@@ -499,13 +585,27 @@ export async function fetchYouTubeDirectVideos({ query = "", region = "IN", maxR
   }
   walk(data);
 
-  // STRICTLY SORT BY REACH / VIEWS DESCENDING
-  videos.sort((a, b) => b.numericViews - a.numericViews);
+  const detailsMap = await hydrateYouTubeVideoDetails(videos.map((v) => v.videoId));
 
-  return videos.slice(0, maxResults).map((v) => {
-    const views = v.numericViews;
-    const likes = Math.max(Math.round(views * 0.048), 800);
+  const hydratedVideos = videos.map((v) => {
+    const detail = detailsMap.get(v.videoId);
+    const views = detail?.viewCount ?? v.numericViews ?? null;
+    const likes = detail?.likeCount ?? null;
+    const comments = detail?.commentCount ?? null;
+    const title = detail?.title || v.title;
+    const channel = detail?.channelTitle || v.channel || "YouTube";
+    return { ...v, detail, views, likes, comments, title, channel };
+  });
+
+  // STRICTLY SORT BY REAL REACH / VIEWS DESCENDING
+  hydratedVideos.sort((a, b) => (b.views || 0) - (a.views || 0));
+
+  return hydratedVideos.slice(0, maxResults).map((v) => {
+    const views = v.views;
+    const likes = v.likes;
+    const comments = v.comments;
     const cleanTitle = v.title.replace(/"/g, "&quot;");
+    const viewsLabel = formatCompactViewsLabel(views) || v.viewsStr || "";
 
     return {
       id: v.isShort ? `yt_short_${v.videoId}` : `yt_${v.videoId}`,
@@ -513,8 +613,8 @@ export async function fetchYouTubeDirectVideos({ query = "", region = "IN", maxR
       source_url: v.isShort ? `https://www.youtube.com/shorts/${v.videoId}` : `https://www.youtube.com/watch?v=${v.videoId}`,
       video_id: v.videoId,
       embed_html: `<iframe src="https://www.youtube.com/embed/${v.videoId}" title="${cleanTitle}" allowfullscreen></iframe>`,
-      thumbnail_url: v.thumb,
-      caption: `${v.title}\n\nBy ${v.channel} • ${v.viewsStr}`,
+      thumbnail_url: v.detail?.thumbnailUrl || v.thumb,
+      caption: `${v.title}\n\nBy ${v.channel}${viewsLabel ? ` • ${viewsLabel}` : ""}`,
       title: v.title,
       creator: v.channel,
       content_type: v.isShort ? "short" : "video",
@@ -522,16 +622,14 @@ export async function fetchYouTubeDirectVideos({ query = "", region = "IN", maxR
       is_short: v.isShort,
       region: regionCode,
       country: regionCode,
-      engagement_score: Math.round(views * 0.5 + likes * 2),
+      engagement_score: Math.round((views || 0) * 0.5 + (likes || 0) * 2 + (comments || 0) * 3),
       metrics: {
-        views,
-        viewCount: views,
-        likes,
-        likeCount: likes,
-        comments: Math.floor(views * 0.01),
+        ...(views !== null ? { views, viewCount: views } : {}),
+        ...(likes !== null ? { likes, likeCount: likes } : {}),
+        ...(comments !== null ? { comments, commentCount: comments } : {}),
       },
       niche_tags: [v.isShort ? "shorts" : "video", `region:${regionCode}`, cleanQuery].filter(Boolean),
-      published_at: new Date(Date.now() - 3600000).toISOString(),
+      published_at: v.detail?.publishedAt || new Date(Date.now() - 3600000).toISOString(),
       ingested_at: new Date().toISOString(),
     };
   });
@@ -603,8 +701,8 @@ export async function fetchYouTubeShorts({ region = "IN", category = "all", quer
               title: vr.title,
               link: `https://www.youtube.com/shorts/${vIdMatch[1]}`,
               thumbnail: vr.thumbnail?.static || vr.thumbnail || `https://i.ytimg.com/vi/${vIdMatch[1]}/hqdefault.jpg`,
-              views_original: vr.views || vr.views_original || "100K+ views",
-              views: vr.views ? Number.parseInt(String(vr.views).replace(/[^0-9]/g, ""), 10) : 100000,
+              views_original: vr.views || vr.views_original || null,
+              views: vr.views ? parseNumericViews(vr.views) : null,
               channel: vr.channel,
             });
           }
@@ -619,41 +717,48 @@ export async function fetchYouTubeShorts({ region = "IN", category = "all", quer
           return true;
         });
 
-        // Sort by views descending (highest reach on top!)
-        uniqueShorts.sort((a, b) => (b.views || 0) - (a.views || 0));
+        const detailsMap = await hydrateYouTubeVideoDetails(uniqueShorts.map((s) => s.video_id));
+        const hydrated = uniqueShorts.map((s) => {
+          const detail = detailsMap.get(s.video_id);
+          const views = detail?.viewCount ?? s.views ?? null;
+          const likes = detail?.likeCount ?? null;
+          const comments = detail?.commentCount ?? null;
+          const channelName = detail?.channelTitle || s.channel?.name || "YouTube";
+          const cleanTitle = detail?.title || s.title || "Trending YouTube Short";
+          const formattedViews = formatCompactViewsLabel(views) || s.views_original || null;
+          return { s, detail, views, likes, comments, channelName, cleanTitle, formattedViews };
+        });
 
-        items = uniqueShorts.map((s) => {
-          const views = s.views || 100000;
-          const likes = Math.max(Math.round(views * 0.058), 1200);
-          const channelName = s.channel?.name || "YouTube Creator";
-          const cleanTitle = s.title || "Trending YouTube Short";
+        // Sort by real views descending (highest reach on top!)
+        hydrated.sort((a, b) => (b.views || 0) - (a.views || 0));
+
+        items = hydrated.map(({ s, detail, views, likes, comments, channelName, cleanTitle, formattedViews }) => {
           return {
             id: `yt_short_${s.video_id}`,
             source_platform: "youtube",
             source_url: `https://www.youtube.com/shorts/${s.video_id}`,
             video_id: s.video_id,
             embed_html: `<iframe src="https://www.youtube-nocookie.com/embed/${s.video_id}?autoplay=1&loop=1" title="${cleanTitle.replace(/"/g, "&quot;")}" allowfullscreen></iframe>`,
-            thumbnail_url: s.thumbnail || `https://i.ytimg.com/vi/${s.video_id}/hqdefault.jpg`,
-            full_image_url: `https://i.ytimg.com/vi/${s.video_id}/maxresdefault.jpg`,
+            thumbnail_url: detail?.thumbnailUrl || s.thumbnail || `https://i.ytimg.com/vi/${s.video_id}/hqdefault.jpg`,
+            full_image_url: detail?.thumbnailUrl || `https://i.ytimg.com/vi/${s.video_id}/maxresdefault.jpg`,
             title: cleanTitle,
-            caption: `⚡ Trending YouTube Short by ${channelName} (${s.views_original || "Trending"})\n\n${cleanTitle}\n\nWatch on YouTube Shorts: https://www.youtube.com/shorts/${s.video_id}`,
+            caption: `⚡ Trending YouTube Short by ${channelName}${formattedViews ? ` (${formattedViews})` : ""}\n\n${cleanTitle}\n\nWatch on YouTube Shorts: https://www.youtube.com/shorts/${s.video_id}`,
             creator: channelName,
             content_type: "short",
             media_type: "video",
             is_short: true,
             region: regionCode,
             country: regionCode,
-            engagement_score: Math.round(views * 0.5 + likes * 2),
+            engagement_score: Math.round((views || 0) * 0.5 + (likes || 0) * 2 + (comments || 0) * 3),
             metrics: {
-              views,
-              viewCount: views,
-              likes,
-              likeCount: likes,
-              formattedViews: s.views_original || `${Math.floor(views / 1000)}K views`,
+              ...(views !== null ? { views, viewCount: views } : {}),
+              ...(likes !== null ? { likes, likeCount: likes } : {}),
+              ...(comments !== null ? { comments, commentCount: comments } : {}),
+              ...(formattedViews ? { formattedViews } : {}),
               platform: "YouTube Shorts",
             },
             niche_tags: ["shorts", "reel", "youtube_shorts", `region:${regionCode}`, category].filter(Boolean),
-            published_at: new Date(Date.now() - 3600000).toISOString(),
+            published_at: detail?.publishedAt || new Date(Date.now() - 3600000).toISOString(),
             ingested_at: new Date().toISOString(),
           };
         });

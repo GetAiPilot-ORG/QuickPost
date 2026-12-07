@@ -278,6 +278,54 @@ export function formatUserFriendlyError(rawError, platform = null) {
   return cleaned.trim();
 }
 
+function isChannelSentForPost(post, selectedPlatform) {
+  if (!post) return false;
+  if (!selectedPlatform || selectedPlatform === "all") {
+    return post.status === "sent";
+  }
+
+  const isSpecificAccount = selectedPlatform.includes(":");
+  const baseSelected = selectedPlatform.split(":")[0];
+  const resultsData = {
+    ...(post.results || post.platform_data?.results || {}),
+    ...(post.platform_data?.channelResults || {}),
+  };
+  const completedChannels = Array.isArray(post.platform_data?.completedChannels)
+    ? post.platform_data.completedChannels.map(String)
+    : [];
+
+  if (isSpecificAccount) {
+    if (completedChannels.includes(selectedPlatform)) return true;
+    if (resultsData[selectedPlatform]?.success === true) return true;
+  } else {
+    if (completedChannels.some((c) => c === baseSelected || c.startsWith(`${baseSelected}:`))) {
+      return true;
+    }
+    if (
+      Object.entries(resultsData).some(
+        ([key, val]) => (key === baseSelected || key.startsWith(`${baseSelected}:`)) && val?.success === true
+      )
+    ) {
+      return true;
+    }
+  }
+
+  const providerSuccess = Boolean(post[`${baseSelected}_success`] || resultsData[baseSelected]?.success);
+  if (providerSuccess) {
+    return true;
+  }
+
+  if (post.status === "sent") {
+    const channelErr =
+      resultsData[selectedPlatform]?.error ||
+      resultsData[baseSelected]?.error ||
+      post[`${baseSelected}_error`];
+    return !channelErr;
+  }
+
+  return false;
+}
+
 function buildPlatforms(post) {
   const selectedChannels = Array.from(new Set([
     ...(Array.isArray(post.selected_channels) ? post.selected_channels : []),
@@ -286,6 +334,11 @@ function buildPlatforms(post) {
 
   const isScheduled = post.status === 'scheduled' && !post.last_error;
   const resultsData = { ...(post.results || post.platform_data?.results || {}), ...(post.platform_data?.channelResults || {}) };
+  const completedSet = new Set(
+    Array.isArray(post.platform_data?.completedChannels)
+      ? post.platform_data.completedChannels.map(String)
+      : []
+  );
 
   const getSpecificPlatformError = (platformId, channelId) => {
     return (
@@ -321,11 +374,18 @@ function buildPlatforms(post) {
   }
   instagramChannels.forEach(igId => {
     const specificErr = getSpecificPlatformError("instagram", igId);
+    const igSuccess = Boolean(
+      post.instagram_success ||
+      resultsData[igId]?.success ||
+      resultsData.instagram?.success ||
+      completedSet.has(igId) ||
+      completedSet.has("instagram")
+    );
     results.push({
       id: igId,
       name: "Instagram",
-      success: isScheduled ? false : Boolean(post.instagram_success),
-      error: isScheduled ? null : (specificErr || (post.status === 'failed' ? post.last_error : null)),
+      success: igSuccess,
+      error: igSuccess || isScheduled ? null : (specificErr || (post.status === 'failed' ? post.last_error : null)),
       url: post.instagram_url,
     });
   });
@@ -340,19 +400,26 @@ function buildPlatforms(post) {
     if (subChannels.length > 0) {
       subChannels.forEach(scId => {
         const specificErr = getSpecificPlatformError(pm.id, scId);
+        const scSuccess = Boolean(
+          pm.success ||
+          resultsData[scId]?.success ||
+          resultsData[pm.id]?.success ||
+          completedSet.has(scId) ||
+          completedSet.has(pm.id)
+        );
         results.push({
           id: scId,
           name: pm.name,
-          success: isScheduled ? false : pm.success,
-          error: isScheduled || (pm.id === "socialpilot" && pm.success) ? null : (specificErr || (post.status === 'failed' ? post.last_error : null)),
+          success: scSuccess,
+          error: scSuccess || isScheduled || (pm.id === "socialpilot" && pm.success) ? null : (specificErr || (post.status === 'failed' ? post.last_error : null)),
           url: pm.url,
         });
       });
     } else if (pm.success || (pm.error && pm.error !== "Not selected")) {
       results.push({
         ...pm,
-        success: isScheduled ? false : pm.success,
-        error: isScheduled ? null : pm.error,
+        success: Boolean(pm.success),
+        error: pm.success || isScheduled ? null : pm.error,
       });
     }
   });
@@ -561,12 +628,17 @@ function PlatformBadge({ platform }) {
 }
 
 /* ── Pinterest Masonry Card ── */
-function PinterestCard({ post, onOpen, formatDate }) {
+function PinterestCard({ post, onOpen, formatDate, selectedPlatform }) {
   const [hovered, setHovered] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const [naturalRatio, setNaturalRatio] = useState(null);
   const platforms = buildPlatforms(post);
-  const isScheduled = post.status === "scheduled";
+  const isSentForChannel =
+    selectedPlatform && selectedPlatform !== "all"
+      ? isChannelSentForPost(post, selectedPlatform)
+      : post.status === "sent";
+  const isScheduled = post.status === "scheduled" && !isSentForChannel;
+  const isProcessingForChannel = post.status === "processing" && !isSentForChannel;
   const isImage =
     post.media_type === "image" ||
     /\.(jpg|jpeg|png|gif|webp)$/i.test(post.video_filename || "");
@@ -574,7 +646,10 @@ function PinterestCard({ post, onOpen, formatDate }) {
   const hasMedia = !!displayUrl;
   const initialMediaRatio = getPostPreviewRatio(post);
   const activeRatio = naturalRatio || initialMediaRatio;
-  const allSuccess = platforms.length > 0 && platforms.every((p) => p.success);
+  const allSuccess =
+    selectedPlatform && selectedPlatform !== "all"
+      ? isSentForChannel
+      : platforms.length > 0 && platforms.every((p) => p.success);
 
   const ICON_MAP = {
     instagram: "ig-instagram-icon.svg",
@@ -915,14 +990,14 @@ function PinterestCard({ post, onOpen, formatDate }) {
                     height: 6,
                     borderRadius: "50%",
                     flexShrink: 0,
-                    background: post.status === 'processing'
+                    background: isProcessingForChannel
                       ? "#eab308"
                       : isScheduled
                         ? "#f97316"
                         : allSuccess
                           ? "#22c55e"
                           : "#ef4444",
-                    boxShadow: post.status === 'processing'
+                    boxShadow: isProcessingForChannel
                       ? "0 0 6px rgba(234,179,8,0.7)"
                       : isScheduled
                         ? "0 0 6px rgba(249,115,22,0.7)"
@@ -939,7 +1014,7 @@ function PinterestCard({ post, onOpen, formatDate }) {
                   }}
                 >
                   {new Date(
-                    isScheduled ? post.scheduled_for : post.posted_at,
+                    isScheduled ? post.scheduled_for : (post.posted_at || post.created_at || post.scheduled_for),
                   ).toLocaleDateString("en-US", {
                     month: "short",
                     day: "numeric",
@@ -1143,7 +1218,11 @@ function resolvePlatformLabel(platform, connectedAccounts) {
 function ListRow({ post, expanded, onToggle, connectedAccounts, onEdit, onDelete, selectedPlatform }) {
   const navigate = useNavigate();
   const platforms = buildPlatforms(post);
-  const isScheduled = post.status === "scheduled";
+  const isSentForChannel =
+    selectedPlatform && selectedPlatform !== "all"
+      ? isChannelSentForPost(post, selectedPlatform)
+      : post.status === "sent";
+  const isScheduled = post.status === "scheduled" && !isSentForChannel;
   const primaryPlatform = platforms.find((p) => p.success) || platforms[0];
   const liveUrl = platforms.find((p) => p.url)?.url;
   const metrics = [
@@ -1639,13 +1718,12 @@ function Dashboard() {
   const [displayCount, setDisplayCount] = useState(BATCH_SIZE);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const loadMoreRef = useRef(null);
+  const initialFetchDoneRef = useRef(false);
 
   const selectedPlatform = searchParams.get("platform") || "all";
 
-  const filtered = useMemo(() => {
+  const baseFiltered = useMemo(() => {
     const list = broadcasts.filter((b) => {
-      if (activeTab === "queue" && b.status === "sent") return false;
-      if (activeTab === "sent" && b.status !== "sent") return false;
       const matchesSearch = (b.caption || "")
         .toLowerCase()
         .includes(searchTerm.toLowerCase());
@@ -1653,14 +1731,17 @@ function Dashboard() {
 
       const isSpecificAccount = selectedPlatform.includes(":");
       const baseSelected = selectedPlatform.split(":")[0];
+      const accountsForProvider = connectedAccounts?.[`${baseSelected}Accounts`];
+      const isSingleAccountForProvider =
+        !Array.isArray(accountsForProvider) || accountsForProvider.length <= 1;
 
-      let matchesPlatform = buildPlatforms(b).some((p) => {
+      const matchesPlatform = buildPlatforms(b).some((p) => {
         if (p.id === selectedPlatform) return true;
-        if (!isSpecificAccount && p.id.split(":")[0] === baseSelected) return true;
+        if ((!isSpecificAccount || isSingleAccountForProvider) && p.id.split(":")[0] === baseSelected) return true;
         return false;
       }) || (Array.isArray(b.selected_channels) && b.selected_channels.some(c => {
         if (c === selectedPlatform) return true;
-        if (!isSpecificAccount && c.split(":")[0] === baseSelected) return true;
+        if ((!isSpecificAccount || isSingleAccountForProvider) && c.split(":")[0] === baseSelected) return true;
         return false;
       }));
 
@@ -1677,24 +1758,57 @@ function Dashboard() {
       const timeB = new Date(b.posted_at || b.created_at || b.scheduled_for || 0).getTime();
       return timeB - timeA;
     });
-  }, [broadcasts, searchTerm, selectedPlatform, activeTab]);
+  }, [broadcasts, searchTerm, selectedPlatform, connectedAccounts]);
+
+  const tabBuckets = useMemo(() => {
+    const sent = [];
+    const queue = [];
+    const drafts = [];
+
+    for (const item of baseFiltered) {
+      if (item.status === "draft") {
+        drafts.push(item);
+      } else if (
+        selectedPlatform !== "all"
+          ? isChannelSentForPost(item, selectedPlatform)
+          : item.status === "sent"
+      ) {
+        sent.push(item);
+      } else {
+        queue.push(item);
+      }
+    }
+
+    return {
+      sent,
+      queue,
+      drafts,
+      history: baseFiltered,
+    };
+  }, [baseFiltered, selectedPlatform]);
+
+  const filtered = tabBuckets[activeTab] || [];
 
   const tabs = [
     {
       id: "sent",
       label: "Sent",
-      count: activeTab === "sent" ? filtered.length : 0,
+      count: tabBuckets.sent.length,
     },
     {
       id: "queue",
       label: "Queue",
-      count: activeTab === "queue" ? filtered.length : 0,
+      count: tabBuckets.queue.length,
     },
-    { id: "drafts", label: "Drafts", count: 0 },
+    {
+      id: "drafts",
+      label: "Drafts",
+      count: tabBuckets.drafts.length,
+    },
     {
       id: "history",
       label: "History",
-      count: activeTab === "history" ? filtered.length : 0,
+      count: tabBuckets.history.length,
     },
   ];
 
@@ -1758,7 +1872,9 @@ function Dashboard() {
   }, [refreshAccounts]);
 
   useEffect(() => {
-    fetchBroadcasts();
+    const isSilent = initialFetchDoneRef.current;
+    initialFetchDoneRef.current = true;
+    fetchBroadcasts(isSilent);
     setDisplayCount(BATCH_SIZE);
   }, [activeTab]);
 
@@ -1779,12 +1895,8 @@ function Dashboard() {
   const fetchBroadcasts = async (silent = false) => {
     try {
       if (!silent) setLoading(true);
-      let params = {};
-      if (activeTab === "sent") params.status = "sent";
-      // Note: activeTab === "queue" fetches all broadcasts for client-side filtering of non-sent or scheduled posts
-
       const [resBroadcasts, resJobs] = await Promise.all([
-        apiClient.get("/api/broadcasts", { params }),
+        apiClient.get("/api/broadcasts"),
         apiClient.get("/api/jobs").catch(() => ({ data: { jobs: [] } }))
       ]);
 
@@ -1805,14 +1917,9 @@ function Dashboard() {
         step: job.step
       }));
 
-      let displayPseudo = [];
-      if (activeTab === "queue" || activeTab === "history" || activeTab === "all") {
-        displayPseudo = pseudoBroadcasts;
-      }
-
       // Filter out any broadcasts that might already exist with the same sourceJobId (if they just completed)
       const existingJobIds = new Set(bcastData.map(b => b.platform_data?.sourceJobId || b.platform_data?.source_job_id).filter(Boolean));
-      const filteredPseudo = displayPseudo.filter(p => !existingJobIds.has(p.id));
+      const filteredPseudo = pseudoBroadcasts.filter(p => !existingJobIds.has(p.id));
 
       const merged = [...filteredPseudo, ...bcastData].sort((a, b) => {
         if (a.status === "processing" && b.status !== "processing") return -1;
@@ -2452,7 +2559,7 @@ function Dashboard() {
         activeTab === "queue" ||
         activeTab === "history") &&
         !loading &&
-        broadcasts.length > 0 && (
+        (tabBuckets[activeTab]?.length > 0 || Boolean(searchTerm.trim())) && (
           <div
             style={{
               background: css.canvas,
@@ -2461,71 +2568,10 @@ function Dashboard() {
               display: "flex",
               flexDirection: window.innerWidth < 768 ? "column" : "row",
               alignItems: window.innerWidth < 768 ? "stretch" : "center",
-              justifyContent: "space-between",
+              justifyContent: "flex-end",
               gap: 16,
             }}
           >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 16,
-                overflowX: "auto",
-                paddingBottom: window.innerWidth < 768 ? 4 : 0,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  flexShrink: 0,
-                }}
-              >
-                <Clock size={14} style={{ color: css.arc }} />
-                <span style={{ fontSize: 13, fontWeight: 700, color: css.ink }}>
-                  {filtered.length}
-                </span>
-                <span style={{ fontSize: 12, color: css.slate, display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  {activeTab === "queue" ? "scheduled" : "total"}
-                  <InfoHelp text={activeTab === "queue" ? "Total queued posts waiting to publish" : "Total broadcasts matching current filters"} />
-                </span>
-              </div>
-              <div
-                style={{
-                  width: 1,
-                  height: 16,
-                  background: css.hairline,
-                  flexShrink: 0,
-                }}
-              />
-              {activeTab !== "queue" && (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    flexShrink: 0,
-                  }}
-                >
-                  <CheckCircle2 size={14} style={{ color: "#22c55e" }} />
-                  <span
-                    style={{ fontSize: 13, fontWeight: 700, color: css.ink }}
-                  >
-                    {
-                      filtered.filter((b) =>
-                        buildPlatforms(b).some((p) => p.success),
-                      ).length
-                    }
-                  </span>
-                  <span style={{ fontSize: 12, color: css.slate, display: "inline-flex", alignItems: "center", gap: 4 }}>
-                    success
-                    <InfoHelp text="Posts with confirmed successful broadcast to at least one target channel" />
-                  </span>
-                </div>
-              )}
-            </div>
-
             <div
               style={{
                 display: "flex",
@@ -2637,6 +2683,7 @@ function Dashboard() {
                       post={item.post}
                       onOpen={() => setSelectedPost(item.post)}
                       formatDate={formatDate}
+                      selectedPlatform={selectedPlatform}
                     />
                   )
                 )}

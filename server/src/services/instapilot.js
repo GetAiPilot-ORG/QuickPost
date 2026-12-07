@@ -1576,11 +1576,29 @@ async function maybeCaptureLead(bot, conversationId, userId, text) {
     .upsert({ user_id: userId, bot_id: bot.id, conversation_id: conversationId, ...lead }, { onConflict: 'conversation_id' });
 }
 
-export async function listConversations(userId) {
-  const { data, error } = await supabase
+export async function listConversations(userId, options = {}) {
+  const db = options.supabase || supabase;
+  const { data: connectedAccounts, error: accountsError } = await db
+    .from('instagram_accounts')
+    .select('id, is_connected, token_status')
+    .eq('user_id', userId)
+    .eq('is_connected', true);
+  if (accountsError) throw accountsError;
+
+  const connectedAccountIds = (connectedAccounts || [])
+    .filter((acc) => acc && acc.is_connected !== false && acc.token_status !== 'disconnected')
+    .map((acc) => acc.id)
+    .filter(Boolean);
+
+  if (connectedAccountIds.length === 0) {
+    return [];
+  }
+
+  const { data, error } = await db
     .from('instagram_conversations')
     .select('*, instagram_bots(bot_name), instagram_messages(message_text,direction,created_at)')
     .eq('user_id', userId)
+    .in('instagram_account_id', connectedAccountIds)
     .order('last_message_at', { ascending: false })
     .limit(50);
   if (error) throw error;
@@ -1595,9 +1613,14 @@ export async function getConversation(userId, conversationId) {
     .eq('id', conversationId)
     .maybeSingle();
   if (error) throw error;
-  if (conversation) {
-    conversation = await refreshConversationProfile(conversation);
+  if (
+    !conversation ||
+    conversation.instagram_accounts?.is_connected === false ||
+    conversation.instagram_accounts?.token_status === 'disconnected'
+  ) {
+    return { conversation: null, messages: [] };
   }
+  conversation = await refreshConversationProfile(conversation);
   const { data: messages, error: messagesError } = await supabase
     .from('instagram_messages')
     .select('*')
