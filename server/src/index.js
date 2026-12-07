@@ -1,4 +1,11 @@
+import dns from 'dns';
 import express from 'express';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes without setDefaultResultOrder
+}
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -38,6 +45,9 @@ const allowedOrigins = [
   CLIENT_URL,
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'http://localhost:8081',
+  'http://127.0.0.1:8081',
+  'http://localhost:19006',
   'https://social.getaipilot.in',
   'https://api.getaipilot.in',
   'https://getaipilot.in',

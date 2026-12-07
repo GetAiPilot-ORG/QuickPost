@@ -1,4 +1,9 @@
 import supabase from './supabase.js';
+import {
+  buildActiveAccountsByPlatform,
+  getAllowedAccountIds,
+  isConversationConnected,
+} from '../utils/inboxFilter.js';
 
 const DEFAULT_PAGE_SIZE = 30;
 const MAX_PAGE_SIZE = 100;
@@ -234,30 +239,28 @@ export async function listInboxConversations(userId, params = {}) {
   const limit = pageSize(params.limit);
   const cursor = decodeInboxCursor(params.cursor);
 
-  // Fetch connected account identifiers for the user
+  // Fetch connected account identifiers for the user first so disconnected channels are excluded
   const [{ data: activeIg }, { data: activeSocial }] = await Promise.all([
     supabase
       .from('instagram_accounts')
-      .select('id, instagram_business_account_id, page_id')
+      .select('id, instagram_business_account_id, page_id, webhook_instagram_user_id')
       .eq('user_id', userId)
       .eq('is_connected', true),
     supabase
       .from('social_tokens')
-      .select('provider, account_id, page_id, instagram_business_id')
-      .eq('user_id', userId)
+      .select('id, provider, account_id, page_id, instagram_business_id, bluesky_did, username')
+      .eq('user_id', userId),
   ]);
 
-  const activeAccountSet = new Set();
-  (activeIg || []).forEach(a => {
-    if (a.id) activeAccountSet.add(String(a.id));
-    if (a.instagram_business_account_id) activeAccountSet.add(String(a.instagram_business_account_id));
-    if (a.page_id) activeAccountSet.add(String(a.page_id));
-  });
-  (activeSocial || []).forEach(s => {
-    if (s.account_id) activeAccountSet.add(String(s.account_id));
-    if (s.page_id) activeAccountSet.add(String(s.page_id));
-    if (s.instagram_business_id) activeAccountSet.add(String(s.instagram_business_id));
-  });
+  const activeByPlatform = buildActiveAccountsByPlatform(activeIg, activeSocial);
+  const allowedAccountIds = getAllowedAccountIds(activeByPlatform, params.platform);
+
+  if (allowedAccountIds.length === 0) {
+    return { items: [], nextCursor: null };
+  }
+  if (params.accountId && params.accountId !== 'all' && !allowedAccountIds.includes(String(params.accountId))) {
+    return { items: [], nextCursor: null };
+  }
 
   const [{ data, error }, { data: userContacts }] = await Promise.all([
     (() => {
@@ -265,6 +268,7 @@ export async function listInboxConversations(userId, params = {}) {
         .from('inbox_conversations')
         .select('*')
         .eq('user_id', userId)
+        .in('account_id', allowedAccountIds)
         .order('last_message_at', { ascending: false })
         .order('id', { ascending: false })
         .limit(limit + 1);
@@ -290,7 +294,7 @@ export async function listInboxConversations(userId, params = {}) {
   });
 
   const hasMore = (data || []).length > limit;
-  const rows = (data || []).slice(0, limit);
+  const rows = (data || []).slice(0, limit).filter((r) => isConversationConnected(r, activeByPlatform));
   return {
     items: rows.map((r) => {
       const handle = (r.contact_handle || r.contact_name || '').toLowerCase().replace(/^@/, '');
@@ -306,8 +310,7 @@ export async function listInboxConversations(userId, params = {}) {
         }
       }
       const item = toInboxItem(r);
-      const isConnected = activeAccountSet.has(String(r.account_id));
-      return { ...item, accountConnected: isConnected };
+      return { ...item, accountConnected: true };
     }),
     nextCursor: hasMore ? encodeInboxCursor(rows.at(-1), 'last_message_at') : null,
   };
