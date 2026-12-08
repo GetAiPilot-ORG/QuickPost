@@ -365,23 +365,35 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
       });
     const failedPlatforms = failedPlatformEntries.map((failure) => `${failure.platform}: ${failure.error}`);
 
-    if (failedPlatforms.length > 0) {
-      await updateBroadcastResults(broadcastId, results, 'failed');
-      const requiresReconnect = failedPlatformEntries.some((failure) =>
-        (failure.platform === 'instagram' || failure.rawPlatform?.startsWith('instagram:')) && isInstagramAuthError(failure.rawError || failure.error)
+    const succeededPlatforms = Object.entries(results)
+      .filter(([platform, result]) =>
+        !['mediaUrl', 'mediaUrls', 'instagramAccounts'].includes(platform) &&
+        !(platform === 'instagram' && results.instagramAccounts) &&
+        !(platform === 'socialpilot' && !channels.includes('socialpilot')) &&
+        result?.success === true
       );
-      const error = new Error(
-        `${requiresReconnect ? 'REAUTH_REQUIRED: ' : ''}Platform publishing failed - ${failedPlatforms.join(' | ')}`
-      );
-      if (requiresReconnect) {
-        error.code = 'REAUTH_REQUIRED';
-        error.statusCode = 401;
-      }
-      throw error;
-    }
 
-    // Update DB with results
-    await updateBroadcastResults(broadcastId, results, 'sent');
+    if (failedPlatforms.length > 0) {
+      if (succeededPlatforms.length > 0) {
+        await updateBroadcastResults(broadcastId, results, 'partially_sent');
+      } else {
+        await updateBroadcastResults(broadcastId, results, 'failed');
+        const requiresReconnect = failedPlatformEntries.some((failure) =>
+          (failure.platform === 'instagram' || failure.rawPlatform?.startsWith('instagram:')) && isInstagramAuthError(failure.rawError || failure.error)
+        );
+        const error = new Error(
+          `${requiresReconnect ? 'REAUTH_REQUIRED: ' : ''}Platform publishing failed - ${failedPlatforms.join(' | ')}`
+        );
+        if (requiresReconnect) {
+          error.code = 'REAUTH_REQUIRED';
+          error.statusCode = 401;
+        }
+        throw error;
+      }
+    } else {
+      // Update DB with results
+      await updateBroadcastResults(broadcastId, results, 'sent');
+    }
 
     if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
       void attachInstagramMetadataToSocialpilotPost(
