@@ -1642,10 +1642,8 @@ function Dashboard() {
 
   const selectedPlatform = searchParams.get("platform") || "all";
 
-  const filtered = useMemo(() => {
-    const list = broadcasts.filter((b) => {
-      if (activeTab === "queue" && b.status === "sent") return false;
-      if (activeTab === "sent" && b.status !== "sent") return false;
+  const baseFiltered = useMemo(() => {
+    return broadcasts.filter((b) => {
       const matchesSearch = (b.caption || "")
         .toLowerCase()
         .includes(searchTerm.toLowerCase());
@@ -1654,17 +1652,46 @@ function Dashboard() {
       const isSpecificAccount = selectedPlatform.includes(":");
       const baseSelected = selectedPlatform.split(":")[0];
 
-      let matchesPlatform = buildPlatforms(b).some((p) => {
-        if (p.id === selectedPlatform) return true;
-        if (!isSpecificAccount && p.id.split(":")[0] === baseSelected) return true;
-        return false;
-      }) || (Array.isArray(b.selected_channels) && b.selected_channels.some(c => {
-        if (c === selectedPlatform) return true;
-        if (!isSpecificAccount && c.split(":")[0] === baseSelected) return true;
-        return false;
-      }));
+      const matchesPlatform =
+        buildPlatforms(b).some((p) => {
+          if (p.id === selectedPlatform) return true;
+          if (!isSpecificAccount && p.id.split(":")[0] === baseSelected) return true;
+          return false;
+        }) ||
+        (Array.isArray(b.selected_channels) &&
+          b.selected_channels.some((c) => {
+            if (c === selectedPlatform) return true;
+            if (!isSpecificAccount && c.split(":")[0] === baseSelected) return true;
+            return false;
+          }));
 
       return matchesSearch && matchesPlatform;
+    });
+  }, [broadcasts, searchTerm, selectedPlatform]);
+
+  const tabCounts = useMemo(() => {
+    let sent = 0;
+    let queue = 0;
+    let drafts = 0;
+    let history = 0;
+    for (const b of baseFiltered) {
+      const st = (b.status || "").toLowerCase();
+      if (st === "sent" || st === "partially_sent") sent += 1;
+      else if (st === "scheduled" || st === "queued" || st === "processing") queue += 1;
+      else if (st === "draft") drafts += 1;
+      if (st !== "draft") history += 1;
+    }
+    return { sent, queue, drafts, history };
+  }, [baseFiltered]);
+
+  const filtered = useMemo(() => {
+    const list = baseFiltered.filter((b) => {
+      const st = (b.status || "").toLowerCase();
+      if (activeTab === "sent") return st === "sent" || st === "partially_sent";
+      if (activeTab === "queue") return st === "scheduled" || st === "queued" || st === "processing";
+      if (activeTab === "drafts") return st === "draft";
+      if (activeTab === "history") return st !== "draft";
+      return true;
     });
 
     // ── Strictly sort newest-first so recently published content appears at the top ──
@@ -1677,24 +1704,32 @@ function Dashboard() {
       const timeB = new Date(b.posted_at || b.created_at || b.scheduled_for || 0).getTime();
       return timeB - timeA;
     });
-  }, [broadcasts, searchTerm, selectedPlatform, activeTab]);
+  }, [baseFiltered, activeTab]);
 
   const tabs = [
     {
       id: "sent",
       label: "Sent",
-      count: activeTab === "sent" ? filtered.length : 0,
+      count: tabCounts.sent,
+      showBadge: true,
     },
     {
       id: "queue",
       label: "Queue",
-      count: activeTab === "queue" ? filtered.length : 0,
+      count: tabCounts.queue,
+      showBadge: true,
     },
-    { id: "drafts", label: "Drafts", count: 0 },
+    {
+      id: "drafts",
+      label: "Drafts",
+      count: tabCounts.drafts,
+      showBadge: true,
+    },
     {
       id: "history",
       label: "History",
-      count: activeTab === "history" ? filtered.length : 0,
+      count: tabCounts.history,
+      showBadge: tabCounts.history > 0,
     },
   ];
 
@@ -1779,12 +1814,8 @@ function Dashboard() {
   const fetchBroadcasts = async (silent = false) => {
     try {
       if (!silent) setLoading(true);
-      let params = {};
-      if (activeTab === "sent") params.status = "sent";
-      // Note: activeTab === "queue" fetches all broadcasts for client-side filtering of non-sent or scheduled posts
-
       const [resBroadcasts, resJobs] = await Promise.all([
-        apiClient.get("/api/broadcasts", { params }),
+        apiClient.get("/api/broadcasts"),
         apiClient.get("/api/jobs").catch(() => ({ data: { jobs: [] } }))
       ]);
 
@@ -2428,7 +2459,7 @@ function Dashboard() {
               }}
             >
               {tab.label}
-              {tab.count > 0 && (
+              {(tab.showBadge || tab.count > 0) && (
                 <span
                   style={{
                     padding: "1px 6px",
@@ -2450,6 +2481,7 @@ function Dashboard() {
       {/* ── Toolbar ── */}
       {(activeTab === "sent" ||
         activeTab === "queue" ||
+        activeTab === "drafts" ||
         activeTab === "history") &&
         !loading &&
         broadcasts.length > 0 && (
@@ -2619,6 +2651,7 @@ function Dashboard() {
           </Masonry>
         ) : (activeTab === "sent" ||
           activeTab === "queue" ||
+          activeTab === "drafts" ||
           activeTab === "history") &&
           filtered.length > 0 ? (
           <>

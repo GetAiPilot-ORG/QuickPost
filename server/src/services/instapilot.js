@@ -1577,10 +1577,22 @@ async function maybeCaptureLead(bot, conversationId, userId, text) {
 }
 
 export async function listConversations(userId) {
+  const { data: connectedAccounts, error: accErr } = await supabase
+    .from('instagram_accounts')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('is_connected', true)
+    .neq('token_status', 'disconnected');
+  if (accErr) throw accErr;
+
+  const connectedIds = (connectedAccounts || []).map((a) => a.id).filter(Boolean);
+  if (connectedIds.length === 0) return [];
+
   const { data, error } = await supabase
     .from('instagram_conversations')
     .select('*, instagram_bots(bot_name), instagram_messages(message_text,direction,created_at)')
     .eq('user_id', userId)
+    .in('instagram_account_id', connectedIds)
     .order('last_message_at', { ascending: false })
     .limit(50);
   if (error) throw error;
@@ -1595,6 +1607,13 @@ export async function getConversation(userId, conversationId) {
     .eq('id', conversationId)
     .maybeSingle();
   if (error) throw error;
+  if (
+    conversation?.instagram_accounts &&
+    (!conversation.instagram_accounts.is_connected ||
+      conversation.instagram_accounts.token_status === 'disconnected')
+  ) {
+    return { conversation: null, messages: [] };
+  }
   if (conversation) {
     conversation = await refreshConversationProfile(conversation);
   }

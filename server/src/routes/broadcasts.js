@@ -601,6 +601,38 @@ router.delete('/broadcasts/:id', authenticateUser, async (req, res) => {
     }
 
     await deleteBroadcast(id);
+
+    // Also remove any corresponding SocialPilot community post from Trend Feed (`posts` table)
+    try {
+      const socialpilotPostId =
+        broadcast.platform_data?.socialpilot?.postId ||
+        broadcast.platform_data?.results?.socialpilot?.postId;
+      const pubKeys = [
+        id,
+        broadcast.platform_data?.sourceJobId,
+        broadcast.platform_data?.source_job_id,
+      ]
+        .filter(Boolean)
+        .map(String);
+
+      if (socialpilotPostId) {
+        await supabase
+          .from('posts')
+          .delete()
+          .eq('source_platform', 'socialpilot')
+          .eq('id', socialpilotPostId);
+      }
+      if (pubKeys.length > 0) {
+        await supabase
+          .from('posts')
+          .delete()
+          .eq('source_platform', 'socialpilot')
+          .in('publication_key', pubKeys);
+      }
+    } catch (spDelErr) {
+      console.warn('⚠️ [DELETE_BROADCAST] Could not remove SocialPilot Trend Feed post:', spDelErr?.message);
+    }
+
     res.json({
       success: true,
       message: 'Post deleted successfully',

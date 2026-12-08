@@ -79,6 +79,7 @@ router.delete('/accounts/:id', authenticateUser, asyncHandler(async (req, res) =
   await disconnectAccount(req.user.userId, req.params.id);
   clearTokensCache(req.user.userId);
   await invalidateInboxCache([req.user.userId, req.user.authUserId, req.user.id].filter(Boolean));
+  await invalidateInstaPilotCache(req.user.userId);
   res.json({ success: true });
 }));
 

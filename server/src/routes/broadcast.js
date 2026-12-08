@@ -1096,6 +1096,10 @@ async function processBroadcastJob({
   // ── Phase 4: Save to DB (85 → 95%) ────────────────────────────────────
   updateJob(jobId, { progress: 87, step: "Saving broadcast record…" });
   try {
+    const immediateSuccessCount = platformPromises.length - failedPlatforms.length;
+    const immediateBroadcastStatus = hasPlatformFailures
+      ? (immediateSuccessCount > 0 ? 'partially_sent' : 'failed')
+      : 'sent';
     const savedBroadcast = await saveBroadcast(userId, caption, filenames, results, mediaType, {
       ...platData,
       sourceJobId: jobId,
@@ -1105,7 +1109,7 @@ async function processBroadcastJob({
       autoDMConfig: canUseAutoDM && autoDMConfig?.enabled ? autoDMConfig : null,
       selected_aspect_ratio: selectedAspectRatio,
       selected_post_size_preset: selectedPostSizePreset
-    }, hasPlatformFailures ? 'failed' : 'sent');
+    }, immediateBroadcastStatus);
     if (canUseAutoDM && autoDMConfig?.enabled && results.instagram?.success) {
       try {
         await createOrUpdateComposerAutomation({
