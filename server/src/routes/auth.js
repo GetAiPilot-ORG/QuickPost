@@ -1451,8 +1451,13 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
     let query = supabase
       .from("social_tokens")
       .delete()
-      .eq("user_id", req.user.userId)
-      .eq("provider", provider);
+      .eq("user_id", req.user.userId);
+
+    if (provider === "youtube") {
+      query = query.in("provider", ["youtube", "google"]);
+    } else {
+      query = query.eq("provider", provider);
+    }
 
     if (accountId && provider !== "instagram") {
       query = query.eq("id", accountId);

@@ -1,14 +1,15 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../context/AuthContext';
-import { usePlatformMetrics } from '../utils/metrics';
+import apiClient from '../utils/apiClient';
+import { resolvePostMetrics, formatMetricCount } from '../utils/postMetrics';
 import {
   X,
   Clock, Heart, MessageCircle, Share2, Bookmark,
   MoreHorizontal, MoreVertical, Send,
   Repeat, MessageSquare, Plus, Music2,
   ThumbsUp, ThumbsDown, Play, User,
-  ChevronLeft, Video, Trash2
+  ChevronLeft, Video, Trash2, RefreshCw
 } from 'lucide-react';
 
 /* ── Platform display config ─────────────────────────────────────────── */
@@ -228,7 +229,7 @@ const ProfileBubble = ({ user, username, picture, className = "w-8 h-8", ring = 
   );
 };
 
-const InstagramOverlay = ({ format, caption, children, isFull, platformUsername, platformPicture, metrics, user }) => {
+const InstagramOverlay = ({ format, caption, children, isFull, platformUsername, platformPicture, metrics, recentComments = [], user }) => {
   if (isFull) {
     const isReel = format.id === 'ig_reel';
     const isStory = format.id === 'ig_story';
@@ -253,7 +254,7 @@ const InstagramOverlay = ({ format, caption, children, isFull, platformUsername,
               </div>
               <div className="flex flex-col">
                 <span className="text-[11px] font-bold shadow-sm">{platformUsername || 'Your Story'}</span>
-                <span className="text-[9px] opacity-70 shadow-sm">{metrics.timestamp || '2h ago'}</span>
+                <span className="text-[9px] opacity-70 shadow-sm">{metrics.timestamp || 'Story'}</span>
               </div>
             </div>
             <MoreHorizontal className="w-4 h-4 shadow-sm" />
@@ -280,13 +281,16 @@ const InstagramOverlay = ({ format, caption, children, isFull, platformUsername,
           <div className="absolute right-3 bottom-24 flex flex-col gap-6 items-center z-10">
             <div className="flex flex-col items-center gap-1">
               <Heart className="w-7 h-7 drop-shadow-lg" />
-              <span className="text-[11px] font-bold drop-shadow-md">{metrics.likes?.toLocaleString() || '1.4k'}</span>
+              <span className="text-[11px] font-bold drop-shadow-md">{formatMetricCount(metrics.likes)}</span>
             </div>
             <div className="flex flex-col items-center gap-1">
               <MessageCircle className="w-7 h-7 drop-shadow-lg" />
-              <span className="text-[11px] font-bold drop-shadow-md">{metrics.comments?.toLocaleString() || '42'}</span>
+              <span className="text-[11px] font-bold drop-shadow-md">{formatMetricCount(metrics.comments)}</span>
             </div>
-            <Send className="w-6 h-6 drop-shadow-lg" />
+            <div className="flex flex-col items-center gap-1">
+              <Send className="w-6 h-6 drop-shadow-lg" />
+              <span className="text-[11px] font-bold drop-shadow-md">{formatMetricCount(metrics.shares, '0')}</span>
+            </div>
             <MoreVertical className="w-5 h-5 drop-shadow-lg" />
             <div className="w-7 h-7 rounded-lg border-2 border-white/80 overflow-hidden mt-1">
               {user?.profile_picture && <img src={user.profile_picture} className="w-full h-full object-cover" />}
@@ -338,7 +342,7 @@ const InstagramOverlay = ({ format, caption, children, isFull, platformUsername,
           </div>
         </div>
 
-        <div className="flex-1 px-4 py-4">
+        <div className="flex-1 px-4 py-4 overflow-y-auto">
           <div className="flex items-start gap-3">
             <ProfileBubble user={user} username={platformUsername} picture={platformPicture} className="w-8 h-8" ring />
             <p className="min-w-0 text-[14px] leading-snug text-black">
@@ -346,23 +350,71 @@ const InstagramOverlay = ({ format, caption, children, isFull, platformUsername,
               {caption}
             </p>
           </div>
-          <div className="mt-20 text-center">
-            <p className="text-[24px] font-bold text-[#1c1e21]">No comments yet.</p>
-            <p className="mt-2 text-[14px] text-[#1c1e21]">Start the conversation.</p>
-          </div>
+          {recentComments.length > 0 ? (
+            <div className="mt-5 space-y-3 border-t border-gray-100 pt-4">
+              {recentComments.map((comment) => (
+                <div key={comment.id} className="flex items-start gap-2.5 text-left">
+                  <ProfileBubble user={null} username={comment.author} picture={comment.avatar} className="w-7 h-7" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] leading-snug text-black break-words">
+                      <span className="font-semibold mr-1.5">{comment.author}</span>
+                      {comment.text}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-16 text-center">
+              {metrics.comments !== null && metrics.comments > 0 ? (
+                <>
+                  <p className="text-[18px] font-bold text-[#1c1e21]">
+                    {metrics.comments.toLocaleString()} {metrics.comments === 1 ? 'comment' : 'comments'}
+                  </p>
+                  <p className="mt-1.5 text-[13px] text-[#626260]">Synced from Instagram</p>
+                </>
+              ) : (
+                <>
+                  <p className="text-[20px] font-bold text-[#1c1e21]">
+                    {metrics.timestamp === 'Scheduled' ? 'Scheduled post' : 'No comments yet.'}
+                  </p>
+                  <p className="mt-1.5 text-[13px] text-[#1c1e21]">
+                    {metrics.timestamp === 'Scheduled' ? 'Engagement metrics appear after publishing.' : 'Start the conversation.'}
+                  </p>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="border-t border-gray-200 px-4 py-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-4 text-black">
-              <Heart className="w-6 h-6" />
-              <MessageCircle className="w-6 h-6" />
-              <Repeat className="w-6 h-6" />
-              <Send className="w-6 h-6" />
+              <span className="inline-flex items-center gap-1.5">
+                <Heart className="w-5 h-5" />
+                <span className="text-[12px] font-semibold">{formatMetricCount(metrics.likes)}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <MessageCircle className="w-5 h-5" />
+                <span className="text-[12px] font-semibold">{formatMetricCount(metrics.comments)}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <Send className="w-5 h-5" />
+                <span className="text-[12px] font-semibold">{formatMetricCount(metrics.shares, '—')}</span>
+              </span>
             </div>
-            <Bookmark className="w-6 h-6 text-black" />
+            <Bookmark className="w-5 h-5 text-black" />
           </div>
-          <p className="mt-3 text-[12px] text-gray-500">{metrics.timestamp} ago</p>
+          {metrics.likes !== null && (
+            <p className="mt-2.5 text-[13px] font-semibold text-black">
+              {metrics.likes.toLocaleString()} {metrics.likes === 1 ? 'like' : 'likes'}
+              {metrics.comments !== null ? ` · ${metrics.comments.toLocaleString()} ${metrics.comments === 1 ? 'comment' : 'comments'}` : ''}
+              {metrics.shares !== null ? ` · ${metrics.shares.toLocaleString()} ${metrics.shares === 1 ? 'share' : 'shares'}` : ''}
+            </p>
+          )}
+          {metrics.timestamp && (
+            <p className="mt-1.5 text-[12px] text-gray-500">{metrics.timestamp}</p>
+          )}
           <div className="mt-5 flex items-center gap-3 border-t border-gray-100 pt-4">
             <ProfileBubble user={user} username={platformUsername} picture={platformPicture} className="w-7 h-7" ring />
             <span className="text-[14px] text-gray-500">Add a comment...</span>
@@ -385,7 +437,7 @@ const YouTubeOverlay = ({ format, caption, children, isFull, platformUsername, p
             <div className="w-11 h-11 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center">
               <ThumbsUp className="w-5 h-5 fill-white" />
             </div>
-            <span className="text-[11px] font-bold">{metrics.likes?.toLocaleString() || 'Like'}</span>
+            <span className="text-[11px] font-bold">{formatMetricCount(metrics.likes)}</span>
           </div>
           <div className="flex flex-col items-center gap-1">
             <div className="w-11 h-11 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center">
@@ -397,7 +449,7 @@ const YouTubeOverlay = ({ format, caption, children, isFull, platformUsername, p
             <div className="w-11 h-11 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center">
               <MessageSquare className="w-5 h-5 fill-white" />
             </div>
-            <span className="text-[11px] font-bold">{metrics.comments?.toLocaleString() || '42'}</span>
+            <span className="text-[11px] font-bold">{formatMetricCount(metrics.comments)}</span>
           </div>
           <div className="flex flex-col items-center gap-1">
             <div className="w-11 h-11 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center">
@@ -437,7 +489,13 @@ const YouTubeOverlay = ({ format, caption, children, isFull, platformUsername, p
             <ProfileBubble user={user} username={platformUsername} picture={platformPicture} className="w-10 h-10" />
             <div className="flex-1">
               <p className="text-[13px] font-bold leading-tight mb-1">{caption || 'Video Title'}</p>
-              <p className="text-[11px] text-gray-400">{platformUsername || user?.name || 'Channel Name'} • {metrics.views.toLocaleString()} views • {metrics.timestamp}</p>
+              <p className="text-[11px] text-gray-400">
+                {platformUsername || user?.name || 'Channel Name'}
+                {metrics.views !== null ? ` • ${metrics.views.toLocaleString()} views` : ''}
+                {metrics.likes !== null ? ` • ${metrics.likes.toLocaleString()} likes` : ''}
+                {metrics.comments !== null ? ` • ${metrics.comments.toLocaleString()} comments` : ''}
+                {metrics.timestamp ? ` • ${metrics.timestamp}` : ''}
+              </p>
             </div>
             <MoreVertical className="w-4 h-4 text-gray-400" />
           </div>
@@ -472,9 +530,11 @@ const LinkedInOverlay = ({ format, caption, children, isFull, platformUsername, 
              <div className="w-3.5 h-3.5 rounded-full bg-[#0a66c2] flex items-center justify-center border border-white"><ThumbsUp size={7} color="white" fill="white" /></div>
              <div className="w-3.5 h-3.5 rounded-full bg-[#df704d] flex items-center justify-center border border-white"><Heart size={7} color="white" fill="white" /></div>
           </div>
-          <span className="text-[10px] text-gray-500">{metrics.likes.toLocaleString()}</span>
+          <span className="text-[10px] text-gray-500">{formatMetricCount(metrics.likes)}</span>
         </div>
-        <div className="text-[10px] text-gray-500">{metrics.comments.toLocaleString()} comments • {metrics.shares.toLocaleString()} shares</div>
+        <div className="text-[10px] text-gray-500">
+          {formatMetricCount(metrics.comments)} comments • {formatMetricCount(metrics.shares)} shares
+        </div>
       </div>
     </div>
   );
@@ -502,9 +562,9 @@ const XOverlay = ({ format, caption, children, isFull, platformUsername, metrics
         {children}
       </div>
       <div className="py-2 border-t border-gray-800 flex items-center justify-around">
-        <div className="flex items-center gap-1.5 text-gray-500"><MessageSquare className="w-4 h-4" /><span className="text-[10px]">{metrics.comments.toLocaleString()}</span></div>
-        <div className="flex items-center gap-1.5 text-gray-500"><Repeat className="w-4 h-4" /><span className="text-[10px]">{metrics.shares.toLocaleString()}</span></div>
-        <div className="flex items-center gap-1.5 text-gray-500"><Heart className="w-4 h-4" /><span className="text-[10px]">{metrics.likes.toLocaleString()}</span></div>
+        <div className="flex items-center gap-1.5 text-gray-500"><MessageSquare className="w-4 h-4" /><span className="text-[10px]">{formatMetricCount(metrics.comments)}</span></div>
+        <div className="flex items-center gap-1.5 text-gray-500"><Repeat className="w-4 h-4" /><span className="text-[10px]">{formatMetricCount(metrics.shares)}</span></div>
+        <div className="flex items-center gap-1.5 text-gray-500"><Heart className="w-4 h-4" /><span className="text-[10px]">{formatMetricCount(metrics.likes)}</span></div>
         <div className="flex items-center gap-1.5 text-gray-500"><Share2 className="w-4 h-4" /></div>
       </div>
     </div>
@@ -573,9 +633,11 @@ const FacebookOverlay = ({ format, caption, children, isFull, platformUsername, 
       <div className="px-3 py-2 border-b border-gray-100 flex justify-between items-center text-[11px] text-gray-500">
          <div className="flex items-center gap-1">
             <div className="w-3.5 h-3.5 rounded-full bg-[#1877F2] flex items-center justify-center"><ThumbsUp size={7} color="white" fill="white" /></div>
-            <span>{metrics.likes.toLocaleString()}</span>
+            <span>{formatMetricCount(metrics.likes)}</span>
          </div>
-         <div>{metrics.comments.toLocaleString()} comments • {metrics.shares.toLocaleString()} shares</div>
+         <div>
+           {formatMetricCount(metrics.comments)} comments • {formatMetricCount(metrics.shares)} shares
+         </div>
       </div>
       <div className="flex items-center justify-between px-6 py-1 bg-white">
         <div className="flex flex-col items-center gap-0.5 text-gray-600">
@@ -617,10 +679,19 @@ const ThreadsOverlay = ({ format, caption, children, isFull, platformUsername, p
               {children}
             </div>
             <div className="flex items-center gap-5 text-black">
-              <Heart className="w-5 h-5" />
-              <MessageCircle className="w-5 h-5" />
-              <Repeat className="w-5 h-5" />
-              <Send className="w-5 h-5" />
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-gray-700">
+                <Heart className="w-5 h-5 text-black" />
+                {formatMetricCount(metrics.likes)}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-gray-700">
+                <MessageCircle className="w-5 h-5 text-black" />
+                {formatMetricCount(metrics.comments)}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-gray-700">
+                <Repeat className="w-5 h-5 text-black" />
+                {formatMetricCount(metrics.shares)}
+              </span>
+              <Send className="w-5 h-5 text-black" />
             </div>
           </div>
         </div>
@@ -664,15 +735,15 @@ const BlueskyOverlay = ({ format, caption, children, isFull, platformUsername, m
           <div className="flex items-center justify-between text-gray-400 max-w-[300px]">
             <div className="flex items-center gap-2">
               <MessageSquare className="w-4 h-4" />
-              <span className="text-[11px]">{metrics.comments.toLocaleString()}</span>
+              <span className="text-[11px]">{formatMetricCount(metrics.comments)}</span>
             </div>
             <div className="flex items-center gap-2">
               <Repeat className="w-4 h-4" />
-              <span className="text-[11px]">{metrics.shares.toLocaleString()}</span>
+              <span className="text-[11px]">{formatMetricCount(metrics.shares)}</span>
             </div>
             <div className="flex items-center gap-2 text-pink-500/80">
               <Heart className="w-4 h-4" />
-              <span className="text-[11px]">{metrics.likes.toLocaleString()}</span>
+              <span className="text-[11px]">{formatMetricCount(metrics.likes)}</span>
             </div>
             <div className="flex items-center gap-2">
               <Bookmark className="w-4 h-4" />
@@ -732,10 +803,10 @@ const RedditOverlay = ({ format, caption, children, isFull, platformUsername, me
       <div className="p-2 flex items-center gap-4 text-gray-500 border-t border-gray-100">
          <div className="flex items-center gap-1 bg-gray-100 px-2 py-1 rounded-full">
             <ThumbsUp className="w-3.5 h-3.5" />
-            <span className="text-[11px] font-bold">{metrics.likes.toLocaleString()}</span>
+            <span className="text-[11px] font-bold">{formatMetricCount(metrics.likes)}</span>
             <ThumbsDown className="w-3.5 h-3.5" />
          </div>
-         <div className="flex items-center gap-1.5"><MessageSquare className="w-3.5 h-3.5" /><span className="text-[11px]">{metrics.comments.toLocaleString()}</span></div>
+         <div className="flex items-center gap-1.5"><MessageSquare className="w-3.5 h-3.5" /><span className="text-[11px]">{formatMetricCount(metrics.comments)}</span></div>
          <div className="flex items-center gap-1.5"><Share2 className="w-3.5 h-3.5" /><span className="text-[11px]">Share</span></div>
       </div>
     </div>
@@ -794,7 +865,7 @@ const PinterestOverlay = ({ format, caption, children, isFull, platformUsername,
 };
 
 /* ── Preview Container (Refactored) ────────────────────────────────── */
-function PreviewContainer({ children, config, format, caption, platformUsername, metrics, user }) {
+function PreviewContainer({ children, config, format, caption, platformUsername, platformPicture, metrics, recentComments, user }) {
   const isVertical = format.ratio.includes('9:16') || format.ratio === '2:3' || format.ratio === '1:2.1' || format.ratio === '4:5';
   const isFull = format.full === true;
   const platformName = config.name.toLowerCase();
@@ -805,7 +876,7 @@ function PreviewContainer({ children, config, format, caption, platformUsername,
       : isVertical ? 'w-[280px]' : 'w-[360px]';
 
   const getOverlay = () => {
-    const props = { format, caption, children, isFull, platformUsername, metrics, user };
+    const props = { format, caption, children, isFull, platformUsername, platformPicture, metrics, recentComments, user };
     if (platformName === 'instagram') return <InstagramOverlay {...props} />;
     if (platformName === 'youtube') return <YouTubeOverlay {...props} />;
     if (platformName === 'linkedin') return <LinkedInOverlay {...props} />;
@@ -848,9 +919,10 @@ function PreviewContainer({ children, config, format, caption, platformUsername,
 /* ── Main Modal ──────────────────────────────────────────────────────── */
 export default function PostPreviewModal({ post, onClose, onDelete }) {
   const { connectedAccounts, user } = useAuth();
-  const metrics = usePlatformMetrics(post.caption || "");
   const [activePlatformIdx, setActivePlatformIdx] = useState(0);
   const [activeFormatIdx, setActiveFormatIdx] = useState(0);
+  const [metricsRefreshTick, setMetricsRefreshTick] = useState(0);
+  const [liveState, setLiveState] = useState({ key: null, metrics: {}, recentComments: [], loading: false });
 
   useEffect(() => {
     if (!post) return;
@@ -859,14 +931,13 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
     return () => window.removeEventListener('keydown', handler);
   }, [onClose, post]);
 
-  if (!post) return null;
-
+  const safePost = post || {};
   const selectedChannels = Array.from(new Set([
-    ...(post.selected_channels || []),
-    ...(post.platform_data?.selectedChannels || []),
+    ...(safePost.selected_channels || []),
+    ...(safePost.platform_data?.selectedChannels || []),
   ].map((channel) => String(channel))));
   const selectedBasePlatforms = new Set(selectedChannels.map((channel) => String(channel).split(':')[0]));
-  const postType = post.platform_data?.postType || post.platform_data?.instagram?.type;
+  const postType = safePost.platform_data?.postType || safePost.platform_data?.instagram?.type;
 
   const postedPlatforms = Object.entries(PLATFORM_CONFIG)
     .flatMap(([id, cfg]) => {
@@ -876,7 +947,7 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
       }
       const entries = platformChannels.length ? platformChannels : [id];
       let finalFormats = cfg.formats;
-      const presetId = post?.platform_data?.parsedPresets?.[id]
+      const presetId = safePost?.platform_data?.parsedPresets?.[id]
         || (id === 'instagram' && postType === 'story' ? 'ig-story' : '');
       if (presetId) {
         let matchedIndex = -1;
@@ -907,8 +978,8 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
         }
       }
       return entries.map((channel) => {
-        const result = getPlatformResult(post, id, channel);
-        const success = result?.success ?? post[`${id}_success`] ?? (selectedBasePlatforms.has(id) && post.status === 'sent');
+        const result = getPlatformResult(safePost, id, channel);
+        const success = result?.success ?? safePost[`${id}_success`] ?? (selectedBasePlatforms.has(id) && safePost.status === 'sent');
         return {
         key: channel,
         channel,
@@ -916,8 +987,8 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
         ...cfg,
         formats: finalFormats,
         success,
-        error: result?.error || post[`${id}_error`],
-        url: result?.videoUrl || result?.shortsUrl || result?.url || post[`${id}_url`] || post[`${id}_shorts_url`],
+        error: result?.error || safePost[`${id}_error`],
+        url: result?.videoUrl || result?.shortsUrl || result?.url || safePost[`${id}_url`] || safePost[`${id}_shorts_url`],
         selected: selectedBasePlatforms.has(id),
       };
       });
@@ -927,12 +998,88 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
   const activePlatform = postedPlatforms[activePlatformIdx];
   const activeFormat   = activePlatform?.formats?.[activeFormatIdx] || activePlatform?.formats?.[0];
   const activeChannel = activePlatform?.channel || null;
+  const activeResult = getPlatformResult(safePost, activePlatform?.id, activeChannel);
+  const activeExternalPostId =
+    activeResult?.mediaId ||
+    activeResult?.videoId ||
+    activeResult?.postId ||
+    (activePlatform?.id === 'instagram' ? safePost.instagram_post_id : null) ||
+    (activePlatform?.id === 'facebook' ? safePost.facebook_post_id : null) ||
+    (activePlatform?.id === 'youtube' ? safePost.youtube_video_id : null) ||
+    null;
   const activeAccount = resolvePlatformAccount({
-    post,
+    post: safePost,
     platformId: activePlatform?.id,
     channel: activeChannel,
     connectedAccounts,
   });
+  const activeChannelAccountId =
+    (activeChannel && String(activeChannel).includes(':') ? String(activeChannel).split(':')[1] : null) ||
+    activeAccount?.instagram_business_id ||
+    activeAccount?.account_id ||
+    activeAccount?.id ||
+    null;
+  const liveFetchKey = post && activePlatform?.id && activeExternalPostId
+    ? `${safePost.id}:${activePlatform.id}:${activeExternalPostId}`
+    : null;
+
+  useEffect(() => {
+    if (!post || safePost.status === 'scheduled' || !liveFetchKey || !activePlatform?.id || !activeExternalPostId) {
+      return;
+    }
+    let cancelled = false;
+    setLiveState({ key: liveFetchKey, metrics: {}, recentComments: [], loading: true });
+
+    apiClient
+      .get('/api/broadcasts/post-metrics', {
+        params: {
+          platform: activePlatform.id,
+          postId: activeExternalPostId,
+          accountId: activeChannelAccountId || undefined,
+          t: Date.now(),
+        },
+      })
+      .then(({ data }) => {
+        if (cancelled) return;
+        setLiveState({
+          key: liveFetchKey,
+          metrics: data?.metrics || {},
+          recentComments: Array.isArray(data?.recentComments) ? data.recentComments : [],
+          loading: false,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLiveState({ key: liveFetchKey, metrics: {}, recentComments: [], loading: false });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [post, safePost.status, liveFetchKey, activePlatform?.id, activeExternalPostId, activeChannelAccountId, metricsRefreshTick]);
+
+  if (!post) return null;
+
+  const baseMetrics = resolvePostMetrics(post, activePlatform?.id, activeChannel);
+  const activeLive = liveState.key === liveFetchKey ? liveState : { metrics: {}, recentComments: [], loading: false };
+  const pickHigherOrDefined = (liveVal, baseVal) => {
+    if (liveVal !== undefined && liveVal !== null) {
+      if (baseVal !== undefined && baseVal !== null) {
+        return Math.max(Number(liveVal), Number(baseVal));
+      }
+      return liveVal;
+    }
+    return baseVal;
+  };
+
+  const metrics = {
+    likes: activeLive.metrics.likes !== undefined ? activeLive.metrics.likes : baseMetrics.likes,
+    comments: activeLive.metrics.comments !== undefined ? activeLive.metrics.comments : baseMetrics.comments,
+    shares: pickHigherOrDefined(activeLive.metrics.shares, baseMetrics.shares),
+    views: pickHigherOrDefined(activeLive.metrics.views, baseMetrics.views),
+    timestamp: baseMetrics.timestamp,
+  };
+  const recentComments = activeLive.recentComments || [];
   const activeUsername =
     getPlatformResult(post, activePlatform?.id, activeChannel)?.username ||
     getAccountUsername(activeAccount) ||
@@ -1053,6 +1200,37 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                   })
                 )}
               </div>
+
+              {activePlatform && (
+                <div className="mt-6 pt-5 border-t border-gray-200/70">
+                  <div className="flex items-center justify-between mb-3">
+                    <p className="text-[11px] font-black text-gray-400 uppercase tracking-[0.1em]">Engagement</p>
+                    <button
+                      type="button"
+                      onClick={() => setMetricsRefreshTick((n) => n + 1)}
+                      disabled={activeLive.loading}
+                      className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-500 hover:text-gray-900 disabled:opacity-50"
+                      title="Refresh live engagement metrics"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${activeLive.loading ? 'animate-spin' : ''}`} />
+                      {activeLive.loading ? 'Syncing...' : 'Refresh'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {[
+                      ['Likes', formatMetricCount(metrics.likes, '—')],
+                      ['Comments', formatMetricCount(metrics.comments, '—')],
+                      ['Shares', formatMetricCount(metrics.shares, '—')],
+                      ['Views', formatMetricCount(metrics.views, '—')],
+                    ].map(([label, val]) => (
+                      <div key={label} className="rounded-xl bg-white border border-gray-200/80 px-3 py-2.5">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">{label}</p>
+                        <p className="text-[15px] font-bold text-gray-900 mt-0.5">{val}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1078,6 +1256,7 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                       platformUsername={activeUsername}
                       platformPicture={activePicture}
                       metrics={metrics}
+                      recentComments={recentComments}
                       user={user}
                     >
                       {(() => {

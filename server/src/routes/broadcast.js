@@ -1,4 +1,8 @@
-import { publishToSocialpilot, resolveSocialProfile } from "../services/socialpilotPublishing.js";
+import {
+  attachInstagramMetadataToSocialpilotPost,
+  publishToSocialpilot,
+  resolveSocialProfile,
+} from "../services/socialpilotPublishing.js";
 import express from "express";
 import { upload, handleUploadError } from "../middleware/upload.js";
 import { getTokensForUser } from "../services/supabase.js";
@@ -634,27 +638,31 @@ async function processBroadcastJob({
     return { platform, result };
   };
 
-  // Always publish user upload to community feed / posts table
-  const socialProfile = resolveSocialProfile(channels, tokens);
-  platformPromises.push(
-    publishToSocialpilot({
-      userId,
-      publicationKey: jobId,
-      caption,
-      mediaUrls,
-      mediaType,
-      thumbnailUrl: finalThumbnailUrl,
-      channels,
-      targetUsername: socialProfile.targetUsername,
-      targetPlatform: socialProfile.targetPlatform,
-      targetAvatarUrl: socialProfile.avatarUrl,
-    }).then(result => {
-      if (channels.includes('socialpilot')) {
-        return onChannelComplete('socialpilot', result);
-      }
-      return { platform: 'socialpilot', result };
-    })
-  );
+  // Publish to SocialPilot Trend Feed only when user opted in
+  const shouldPublishSocialpilot =
+    channels.includes('socialpilot') || platData?.socialpilot?.enabled === true;
+  if (shouldPublishSocialpilot) {
+    const socialProfile = resolveSocialProfile(channels, tokens);
+    platformPromises.push(
+      publishToSocialpilot({
+        userId,
+        publicationKey: jobId,
+        caption,
+        mediaUrls,
+        mediaType,
+        thumbnailUrl: finalThumbnailUrl,
+        channels,
+        targetUsername: socialProfile.targetUsername,
+        targetPlatform: socialProfile.targetPlatform,
+        targetAvatarUrl: socialProfile.avatarUrl,
+      }).then(result => {
+        if (channels.includes('socialpilot')) {
+          return onChannelComplete('socialpilot', result);
+        }
+        return { platform: 'socialpilot', result };
+      })
+    );
+  }
 
   for (const account of resolveSocialPublishChannels("pinterest", channels, tokens.pinterestAccounts || [])) {
     const resolvedCaption = resolveMentions(platData?.pinterest?.title || caption, 'pinterest', account);
@@ -1110,6 +1118,12 @@ async function processBroadcastJob({
       selected_aspect_ratio: selectedAspectRatio,
       selected_post_size_preset: selectedPostSizePreset
     }, immediateBroadcastStatus);
+    if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
+      void attachInstagramMetadataToSocialpilotPost(userId, jobId, {
+        instagramMediaId: results.instagram.mediaId,
+        instagramUrl: results.instagram.url || results.instagram.permalink,
+      });
+    }
     if (canUseAutoDM && autoDMConfig?.enabled && results.instagram?.success) {
       try {
         await createOrUpdateComposerAutomation({

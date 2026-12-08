@@ -56,11 +56,13 @@ export async function getUserTrendPreferences(userId) {
           
           const hasSavedInterests =
             preferences.selectedTopicIds.length > 0 ||
-            Boolean(preferences.interests.trim());
+            Boolean(preferences.interests.trim()) ||
+            Boolean(preferences.work.trim()) ||
+            preferences.recentSearches.length > 0;
 
           preferences.hasInterests = hasSavedInterests;
-          // Only truly onboarded if user has at least one topic or custom interest saved in DB
-          preferences.onboarded = Boolean(meta.onboarded) && hasSavedInterests;
+          // Only truly onboarded if user has at least one topic, search, or custom interest saved in DB
+          preferences.onboarded = hasSavedInterests;
           preferences.isCustomized = hasSavedInterests;
         }
       } catch (authErr) {
@@ -159,8 +161,12 @@ export async function saveUserTrendPreferences(
 
       nextRecentSearches = sanitizeRecentSearchesList(nextRecentSearches);
 
-      const hasSavedInterests = cleanTopicIds.length > 0 || Boolean(cleanInterests) || Boolean(cleanWork);
-      const isActuallyOnboarded = hasSavedInterests ? Boolean(onboarded) : false;
+      const hasSavedInterests =
+        cleanTopicIds.length > 0 ||
+        Boolean(cleanInterests) ||
+        Boolean(cleanWork) ||
+        nextRecentSearches.length > 0;
+      const isActuallyOnboarded = hasSavedInterests;
 
       const updatedTrend = {
         ...existingTrend,
@@ -199,8 +205,12 @@ export async function saveUserTrendPreferences(
       // Ignore if table does not exist
     }
 
-    const hasSavedInterests = cleanTopicIds.length > 0 || Boolean(cleanInterests) || Boolean(cleanWork);
-    const isActuallyOnboarded = hasSavedInterests ? Boolean(onboarded) : false;
+    const hasSavedInterests =
+      cleanTopicIds.length > 0 ||
+      Boolean(cleanInterests) ||
+      Boolean(cleanWork) ||
+      nextRecentSearches.length > 0;
+    const isActuallyOnboarded = hasSavedInterests;
 
     const savedPreferences = {
       selectedTopicIds: cleanTopicIds,
@@ -548,5 +558,90 @@ export async function deleteUserSearch(userId, query) {
   } catch (err) {
     console.warn("[USER-TRENDS] Error deleting search:", err.message);
     return false;
+  }
+}
+
+/**
+ * Completely reset all trend preferences, interest topics, and search history for a user
+ */
+export async function resetUserTrendPreferences(userId) {
+  if (!userId) throw new Error("userId is required to reset preferences");
+
+  const cleanUserId = String(userId).trim();
+  const nowIso = new Date().toISOString();
+  const emptyPreferences = {
+    selectedTopicIds: [],
+    interests: "",
+    work: "",
+    goal: "",
+    recentSearches: [],
+    onboarded: false,
+    hasInterests: false,
+    isCustomized: false,
+  };
+
+  try {
+    let authUser = null;
+    let actualUserId = cleanUserId;
+
+    if (isValidUUID(cleanUserId)) {
+      try {
+        const { data } = await supabase.auth.admin.getUserById(cleanUserId);
+        authUser = data?.user || null;
+      } catch { }
+    }
+
+    if (!authUser) {
+      try {
+        const { data: uRow } = await supabase
+          .from("users")
+          .select("auth_user_id, id")
+          .or(`id.eq.${cleanUserId},auth_user_id.eq.${cleanUserId}`)
+          .maybeSingle();
+        if (uRow?.auth_user_id) {
+          actualUserId = uRow.auth_user_id;
+          const { data } = await supabase.auth.admin.getUserById(actualUserId);
+          authUser = data?.user || null;
+        }
+      } catch { }
+    }
+
+    if (authUser && isValidUUID(actualUserId)) {
+      const currentMeta = authUser.user_metadata || {};
+      await supabase.auth.admin.updateUserById(actualUserId, {
+        user_metadata: {
+          ...currentMeta,
+          trend_preferences: {
+            selectedTopicIds: [],
+            interests: "",
+            work: "",
+            goal: "",
+            recentSearches: [],
+            onboarded: false,
+            updatedAt: nowIso,
+          },
+        },
+      });
+    }
+
+    const userIdsToClear = Array.from(new Set([actualUserId, cleanUserId].filter(Boolean)));
+    for (const idToClear of userIdsToClear) {
+      try {
+        await supabase.from("user_trend_preferences").delete().eq("user_id", idToClear);
+      } catch { }
+      try {
+        await supabase.from("user_trend_searches").delete().eq("user_id", idToClear);
+      } catch { }
+      preferencesCache.delete(idToClear);
+      searchHistoryCache.delete(idToClear);
+    }
+
+    return {
+      success: true,
+      preferences: emptyPreferences,
+    };
+  } catch (err) {
+    console.error("[USER-TRENDS] Error resetting preferences for user:", cleanUserId, err.message);
+    throw err;
   }
 }

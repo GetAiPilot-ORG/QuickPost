@@ -13,6 +13,7 @@ import {
 import {
   getUserTrendPreferences,
   saveUserTrendPreferences,
+  resetUserTrendPreferences,
   recordUserSearch,
   getUserRecentSearches,
   deleteUserSearch,
@@ -265,14 +266,7 @@ router.delete("/trends/preferences", authenticateUser, async (req, res) => {
     if (!userId) {
       return res.status(401).json({ success: false, error: "Unauthorized" });
     }
-    const result = await saveUserTrendPreferences(userId, {
-      selectedTopicIds: [],
-      interests: "",
-      work: "",
-      goal: "",
-      recentSearches: [],
-      onboarded: false,
-    });
+    const result = await resetUserTrendPreferences(userId);
     res.json({ success: true, preferences: result?.preferences || null });
   } catch (err) {
     console.error("[TREND-FEED] Reset preferences error:", err);

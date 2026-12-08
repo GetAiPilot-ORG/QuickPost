@@ -1,6 +1,10 @@
 import { communityFeedPost } from "./socialpilotPublishing.js";
 import IORedis from "ioredis";
 import crypto from "crypto";
+import axios from "axios";
+import { decryptToken as decryptTokenEncryption } from "./tokenEncryption.js";
+import { decryptToken as decryptInstaPilotToken } from "./instapilot.js";
+import { findDeletedInstagramTrendPostIds } from "../utils/instagramTrendSync.js";
 import {
   fetchYouTubeTrends,
   fetchYouTubeShorts,
@@ -39,7 +43,7 @@ export function getCanonicalPostKey(post) {
   if (ytMatch?.[1]) {
     return `yt_${ytMatch[1]}`;
   }
-  const pinMatch = String(post.source_url || "").match(/pin\/(\d+)/i);
+  const pinMatch = String(post.source_url || "").match(/pin\/([\w-]+)/i);
   if (pinMatch?.[1]) {
     return `pin_${pinMatch[1]}`;
   }
@@ -136,6 +140,16 @@ export function getTrendFeedCache() {
   return redisClient;
 }
 
+function hashSeededScore(key, seed) {
+  const s = String(key || "");
+  let h = (seed ^ 0x811c9dc5) >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return (h % 100000) / 100000;
+}
+
 function cacheKey(params) {
   const seenHash = crypto
     .createHash("sha1")
@@ -152,11 +166,12 @@ function cacheKey(params) {
         params.region || "IN",
         params.search || "",
         params.page || 1,
+        params.seed || 0,
       ].join("|")
     )
     .digest("hex")
     .slice(0, 12);
-  return `trend:feed:v3:${params.limit || DEFAULT_LIMIT}:${params.cursor || "first"}:${seenHash}`;
+  return `trend:feed:v4:${params.limit || DEFAULT_LIMIT}:${params.cursor || "first"}:${seenHash}`;
 }
 
 async function readCache(cache, key) {
@@ -174,6 +189,153 @@ async function writeCache(cache, key, value) {
   try {
     await cache.set(key, JSON.stringify(value), "EX", CACHE_TTL_SECONDS);
   } catch {}
+}
+
+export async function invalidateTrendFeedCache(cache = getTrendFeedCache()) {
+  if (!cache) return;
+  try {
+    const keys = await cache.keys("trend:feed:v4:*");
+    if (keys.length > 0) {
+      await cache.del(...keys);
+    }
+  } catch {}
+}
+
+const igTrendPruneCooldown = new Map();
+const IG_TREND_PRUNE_INTERVAL_MS = 45 * 1000;
+
+function safeDecryptTrendIgToken(encToken) {
+  if (!encToken) return null;
+  let decrypted = null;
+  if (typeof encToken === "string" && encToken.startsWith("enc:v1:")) {
+    try {
+      decrypted = decryptInstaPilotToken(encToken);
+    } catch {
+      try {
+        decrypted = decryptTokenEncryption(encToken);
+      } catch {
+        decrypted = encToken;
+      }
+    }
+  } else {
+    try {
+      decrypted = decryptTokenEncryption(encToken);
+    } catch {
+      decrypted = encToken;
+    }
+  }
+  if (typeof decrypted === "object" && decrypted !== null) {
+    return decrypted.pageAccessToken || decrypted.userAccessToken || decrypted.accessToken || null;
+  }
+  if (typeof decrypted === "string" && decrypted.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(decrypted);
+      return parsed.pageAccessToken || parsed.userAccessToken || parsed.accessToken || decrypted;
+    } catch {}
+  }
+  return decrypted;
+}
+
+async function pruneDeletedInstagramCommunityPosts(userId, rows = [], { supabase, refresh = false, cache = null } = {}) {
+  if (!userId || !supabase || !Array.isArray(rows) || rows.length === 0) return rows;
+
+  const hasIgCandidate = rows.some((r) => {
+    if (r?.source_platform !== "socialpilot") return false;
+    const tags = Array.isArray(r.niche_tags) ? r.niche_tags : [];
+    return tags.includes("platform:instagram") || String(r.creator || "").startsWith("@");
+  });
+  if (!hasIgCandidate) return rows;
+
+  const lastChecked = igTrendPruneCooldown.get(String(userId)) || 0;
+  if (!refresh && Date.now() - lastChecked < IG_TREND_PRUNE_INTERVAL_MS) {
+    return rows;
+  }
+  igTrendPruneCooldown.set(String(userId), Date.now());
+
+  try {
+    const [{ data: igAccounts }, { data: socialTokens }] = await Promise.all([
+      supabase
+        .from("instagram_accounts")
+        .select("id, instagram_business_account_id, instagram_username, access_token_encrypted")
+        .eq("user_id", userId)
+        .eq("is_connected", true),
+      supabase
+        .from("social_tokens")
+        .select("account_id, instagram_business_id, username, access_token")
+        .eq("user_id", userId)
+        .eq("provider", "instagram"),
+    ]);
+
+    const accountsToCheck = [];
+    const seenIgIds = new Set();
+
+    for (const acc of igAccounts || []) {
+      const igId = acc.instagram_business_account_id || acc.id;
+      const tokenRow = (socialTokens || []).find(
+        (t) => String(t.account_id) === String(igId) || String(t.instagram_business_id) === String(igId)
+      );
+      const token = safeDecryptTrendIgToken(tokenRow?.access_token) || safeDecryptTrendIgToken(acc.access_token_encrypted);
+      if (igId && token && !seenIgIds.has(String(igId))) {
+        seenIgIds.add(String(igId));
+        accountsToCheck.push({ igId: String(igId), username: acc.instagram_username || tokenRow?.username, token });
+      }
+    }
+
+    for (const row of socialTokens || []) {
+      const igId = row.instagram_business_id || row.account_id;
+      const token = safeDecryptTrendIgToken(row.access_token);
+      if (igId && token && !seenIgIds.has(String(igId))) {
+        seenIgIds.add(String(igId));
+        accountsToCheck.push({ igId: String(igId), username: row.username, token });
+      }
+    }
+
+    if (accountsToCheck.length === 0) return rows;
+
+    const snapshots = [];
+    for (const acc of accountsToCheck) {
+      try {
+        const isDirect = acc.token.startsWith("IG") || acc.token.startsWith("IGA");
+        const primaryUrl = isDirect
+          ? `https://graph.instagram.com/v24.0/${acc.igId}/media`
+          : `https://graph.facebook.com/v21.0/${acc.igId}/media`;
+        let res;
+        try {
+          res = await axios.get(primaryUrl, {
+            params: { access_token: acc.token, fields: "id,caption,permalink,timestamp", limit: 50 },
+            timeout: 4500,
+          });
+        } catch (err) {
+          if (!isDirect) throw err;
+          res = await axios.get("https://graph.instagram.com/v24.0/me/media", {
+            params: { access_token: acc.token, fields: "id,caption,permalink,timestamp", limit: 50 },
+            timeout: 4500,
+          });
+        }
+        if (Array.isArray(res?.data?.data)) {
+          snapshots.push({
+            username: acc.username,
+            mediaItems: res.data.data,
+            limit: 50,
+          });
+        }
+      } catch {
+        // Ignore transient Graph API failures so valid Trend Feed posts are never dropped
+      }
+    }
+
+    const idsToDelete = findDeletedInstagramTrendPostIds(rows, userId, snapshots);
+    if (idsToDelete.length > 0) {
+      await supabase.from("posts").delete().in("id", idsToDelete);
+      await invalidateTrendFeedCache(cache);
+      const deletedSet = new Set(idsToDelete.map(String));
+      return rows.filter((r) => !deletedSet.has(String(r.id)));
+    }
+  } catch (err) {
+    console.warn("[TREND-FEED] External Instagram post prune notice:", err?.message);
+  }
+
+  return rows;
 }
 
 export function scoreTrendPost(post, now = new Date()) {
@@ -260,9 +422,11 @@ async function fetchLiveExternalPosts({
   isFilteredToSingleTopic = false,
   activeTopic = null,
   page = 1,
+  seed = 0,
   token = null,
 }) {
   const promises = [];
+  const extPage = seed > 0 ? page + (seed % 3) : page;
 
   // Case 1: Explicit search term typed by user
   if (search && String(search).trim()) {
@@ -319,22 +483,23 @@ async function fetchLiveExternalPosts({
   // Case 2: Specific category selected by user from category pills (e.g. Gaming, Tech & AI, Design & Art)
   else if (category && category !== "all") {
     const pLimit = type === "pinterest" ? 40 : 25;
+    const ytMax = seed > 0 ? 30 : 25;
 
     if (type === "all" || type === "pinterest" || type === "visuals") {
-      promises.push(fetchPinterestTrends({ category, query: "", limit: pLimit, page, token, region }));
+      promises.push(fetchPinterestTrends({ category, query: "", limit: pLimit, page: extPage, token, region }));
     }
     if (type === "all" || type === "shorts" || type === "videos") {
-      promises.push(fetchYouTubeShorts({ region, category, query: "", maxResults: 25, page }));
+      promises.push(fetchYouTubeShorts({ region, category, query: "", maxResults: ytMax, page }));
     }
     if (type === "all" || type === "videos") {
-      promises.push(fetchYouTubeTrends({ region, category, maxResults: 25, page }));
-      promises.push(fetchPexelsTrends({ category, query: "", perPage: 25, page, region }));
+      promises.push(fetchYouTubeTrends({ region, category, maxResults: ytMax, page }));
+      promises.push(fetchPexelsTrends({ category, query: "", perPage: 25, page: extPage, region }));
     }
     if (type === "all" || type === "visuals") {
-      promises.push(fetchUnsplashTrends({ category, query: "", perPage: 25, page, region }));
+      promises.push(fetchUnsplashTrends({ category, query: "", perPage: 25, page: extPage, region }));
     }
     if (type === "all" || type === "news") {
-      promises.push(fetchTrendingNews({ category, region, query: "", page }));
+      promises.push(fetchTrendingNews({ category, region, query: "", page: extPage }));
     }
     if (type === "searches") {
       promises.push(fetchGoogleTrends({ geo: region, page }));
@@ -355,7 +520,7 @@ async function fetchLiveExternalPosts({
 
       if (type === "all" || type === "pinterest" || type === "visuals") {
         promises.push(
-          fetchPinterestTrends({ category: subCat, query: pinQ, limit: 25, page, token, region })
+          fetchPinterestTrends({ category: subCat, query: pinQ, limit: 25, page: extPage, token, region })
             .then((pins) =>
               Array.isArray(pins)
                 ? pins
@@ -373,7 +538,7 @@ async function fetchLiveExternalPosts({
       }
       if (type === "all" || type === "shorts" || type === "videos") {
         promises.push(
-          fetchYouTubeShorts({ region, category: subCat, query: ytQ, maxResults: 20, page })
+          fetchYouTubeShorts({ region, category: subCat, query: ytQ, maxResults: seed > 0 ? 30 : 20, page })
             .then((shorts) =>
               Array.isArray(shorts)
                 ? shorts
@@ -391,7 +556,7 @@ async function fetchLiveExternalPosts({
       }
       if (type === "all" || type === "videos") {
         promises.push(
-          fetchYouTubeTrends({ region, category: subCat, query: ytQ, maxResults: 25, page })
+          fetchYouTubeTrends({ region, category: subCat, query: ytQ, maxResults: seed > 0 ? 30 : 25, page })
             .then((videos) =>
               Array.isArray(videos)
                 ? videos
@@ -408,11 +573,11 @@ async function fetchLiveExternalPosts({
         );
       }
       if (type === "visuals" || activeTopic.label.toLowerCase().includes("stock")) {
-        promises.push(fetchPexelsTrends({ category: subCat, query: pinQ, perPage: 20, page, region }));
-        promises.push(fetchUnsplashTrends({ category: subCat, query: pinQ, perPage: 20, page, region }));
+        promises.push(fetchPexelsTrends({ category: subCat, query: pinQ, perPage: 20, page: extPage, region }));
+        promises.push(fetchUnsplashTrends({ category: subCat, query: pinQ, perPage: 20, page: extPage, region }));
       }
       if (type === "all" || type === "news") {
-        promises.push(fetchTrendingNews({ category: subCat, region, query: ytQ, page }));
+        promises.push(fetchTrendingNews({ category: subCat, region, query: ytQ, page: extPage }));
       }
     } else {
       // MIXED FEED: Prioritize user's searched topics and tuned topics at the very front of the pool!
@@ -460,13 +625,16 @@ async function fetchLiveExternalPosts({
       }
 
       // In personalized feed, fetch across user's topics (up to 6 topics on Page 1 for rich diverse niche coverage)
+      // Rotate starting topic by seed on page reload / refresh so content changes while topics stay the same
       const countForPage = page === 1 ? Math.min(topicsPool.length, 6) : Math.min(topicsPool.length, 4);
-      const startIndex = ((page - 1) * countForPage) % topicsPool.length;
+      const topicRotation = seed > 0 && topicsPool.length > 1 ? seed % topicsPool.length : 0;
+      const startIndex = ((page - 1) * countForPage + topicRotation) % topicsPool.length;
       let topicsForPage = topicsPool.slice(startIndex, startIndex + countForPage);
       if (topicsForPage.length < countForPage && topicsPool.length >= countForPage) {
         topicsForPage = [...topicsForPage, ...topicsPool.slice(0, countForPage - topicsForPage.length)];
       }
       const limitPerTopic = Math.max(Math.floor(36 / topicsForPage.length), 8);
+      const ytPerTopic = seed > 0 ? Math.min(Math.max(limitPerTopic * 2, 18), 30) : limitPerTopic;
 
       for (const tDef of topicsForPage) {
         const pinQ = getPinterestTopicQuery(tDef);
@@ -475,7 +643,7 @@ async function fetchLiveExternalPosts({
 
         if (type === "all" || type === "pinterest" || type === "visuals") {
           promises.push(
-            fetchPinterestTrends({ category: subCat, query: pinQ, limit: limitPerTopic, page, token, region })
+            fetchPinterestTrends({ category: subCat, query: pinQ, limit: limitPerTopic, page: extPage, token, region })
               .then((pins) =>
                 Array.isArray(pins)
                   ? pins
@@ -493,7 +661,7 @@ async function fetchLiveExternalPosts({
         }
         if (type === "all" || type === "shorts" || type === "videos") {
           promises.push(
-            fetchYouTubeShorts({ region, category: subCat, query: ytQ, maxResults: limitPerTopic, page })
+            fetchYouTubeShorts({ region, category: subCat, query: ytQ, maxResults: ytPerTopic, page })
               .then((shorts) =>
                 Array.isArray(shorts)
                   ? shorts
@@ -511,7 +679,7 @@ async function fetchLiveExternalPosts({
         }
         if (type === "all" || type === "videos") {
           promises.push(
-            fetchYouTubeTrends({ region, category: subCat, query: ytQ, maxResults: limitPerTopic, page })
+            fetchYouTubeTrends({ region, category: subCat, query: ytQ, maxResults: ytPerTopic, page })
               .then((videos) =>
                 Array.isArray(videos)
                   ? videos
@@ -530,14 +698,16 @@ async function fetchLiveExternalPosts({
       }
 
       // Visuals & News for primary topic of this page (strictly verified against topic)
-      const primary = topicsForPage[(page - 1) % topicsForPage.length] || topicsForPage[0];
+      const primary =
+        topicsForPage[(page - 1 + (seed > 0 ? seed % topicsForPage.length : 0)) % topicsForPage.length] ||
+        topicsForPage[0];
       if (primary) {
         const pQuery = getPinterestTopicQuery(primary);
         const pYt = primary.searchQuery || primary.label;
         const pCat = primary.subCategory || "all";
         if (type === "visuals" || primary.label.toLowerCase().includes("stock")) {
           promises.push(
-            fetchPexelsTrends({ category: pCat, query: pQuery, perPage: 12, page, region })
+            fetchPexelsTrends({ category: pCat, query: pQuery, perPage: 12, page: extPage, region })
               .then((items) =>
                 Array.isArray(items)
                   ? items
@@ -553,7 +723,7 @@ async function fetchLiveExternalPosts({
               .catch(() => [])
           );
           promises.push(
-            fetchUnsplashTrends({ category: pCat, query: pQuery, perPage: 12, page, region })
+            fetchUnsplashTrends({ category: pCat, query: pQuery, perPage: 12, page: extPage, region })
               .then((items) =>
                 Array.isArray(items)
                   ? items
@@ -571,7 +741,7 @@ async function fetchLiveExternalPosts({
         }
         if (type === "all" || type === "news") {
           promises.push(
-            fetchTrendingNews({ category: pCat, region, query: pYt, page })
+            fetchTrendingNews({ category: pCat, region, query: pYt, page: extPage })
               .then((items) =>
                 Array.isArray(items)
                   ? items
@@ -592,22 +762,23 @@ async function fetchLiveExternalPosts({
   }
   // Case 3: Global unpersonalized fallback
   else {
+    const ytMax = seed > 0 ? 30 : 25;
     if (type === "all" || type === "pinterest" || type === "visuals") {
       const pLimit = type === "pinterest" ? 40 : 25;
-      promises.push(fetchPinterestTrends({ category, query: "", limit: pLimit, page, token, region }));
+      promises.push(fetchPinterestTrends({ category, query: "", limit: pLimit, page: extPage, token, region }));
     }
     if (type === "all" || type === "shorts" || type === "videos") {
-      promises.push(fetchYouTubeShorts({ region, category, maxResults: 25, page }));
+      promises.push(fetchYouTubeShorts({ region, category, maxResults: ytMax, page }));
     }
     if (type === "all" || type === "videos") {
-      promises.push(fetchYouTubeTrends({ region, category, maxResults: 25, page }));
-      promises.push(fetchPexelsTrends({ category, query: "", perPage: 25, page, region }));
+      promises.push(fetchYouTubeTrends({ region, category, maxResults: ytMax, page }));
+      promises.push(fetchPexelsTrends({ category, query: "", perPage: 25, page: extPage, region }));
     }
     if (type === "all" || type === "visuals") {
-      promises.push(fetchUnsplashTrends({ category, query: "", perPage: 25, page, region }));
+      promises.push(fetchUnsplashTrends({ category, query: "", perPage: 25, page: extPage, region }));
     }
     if (type === "all" || type === "news") {
-      promises.push(fetchTrendingNews({ category, region, query: "", page }));
+      promises.push(fetchTrendingNews({ category, region, query: "", page: extPage }));
     }
     if (type === "searches") {
       promises.push(fetchGoogleTrends({ geo: region, page }));
@@ -647,8 +818,16 @@ export async function getCommunityFeedPage(params = {}, options = {}) {
   if (search) query = query.ilike('caption', `%${search}%`);
   const { data, error } = await query.limit(limit + 1);
   if (error) throw error;
-  const rows = (data || []).slice(0, limit);
-  const hasMore = (data || []).length > limit;
+  let fetchedRows = data || [];
+  if (options.userId && options.skipExternal !== true) {
+    fetchedRows = await pruneDeletedInstagramCommunityPosts(options.userId, fetchedRows, {
+      supabase: db,
+      refresh: Number(params.seed || params.refresh || 0) > 0,
+      cache: options.cache === undefined ? getTrendFeedCache() : options.cache,
+    });
+  }
+  const rows = fetchedRows.slice(0, limit);
+  const hasMore = fetchedRows.length > limit;
   const last = rows.at(-1);
   return { success: true, items: rows.map(communityFeedPost), hasMore, nextCursor: hasMore ? Buffer.from(JSON.stringify({ at: new Date(last.published_at).toISOString(), id: last.id })).toString('base64url') : null, cached: false };
 }
@@ -659,6 +838,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
   const supabase = options.supabase || (await defaultSupabase());
   const now = options.now || new Date();
   const seenIds = parseSeenPostIds(params.seen);
+  const refreshSeed = Math.max(0, Number.parseInt(params.seed || params.refresh || "0", 10) || 0);
   const interests = parseTrendInterests(params.interests || params.topics);
   const type = params.type || "all";
   const category = params.category || "all";
@@ -825,6 +1005,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
     region,
     search,
     page: pageNumber,
+    seed: refreshSeed,
   });
 
   const cached = await readCache(cache, key);
@@ -868,7 +1049,20 @@ export async function getTrendFeedPage(params = {}, options = {}) {
       }
 
       const { data, error } = await query.limit(CANDIDATE_LIMIT);
-      const combined = [...(spRows || []), ...(data || [])];
+      let cleanedSpRows = spRows || [];
+      if (userId && options.skipExternal !== true) {
+        cleanedSpRows = await pruneDeletedInstagramCommunityPosts(userId, cleanedSpRows, {
+          supabase,
+          refresh: refreshSeed > 0,
+          cache,
+        });
+      }
+      const deletedSpIds = new Set(
+        (spRows || [])
+          .filter((r) => !cleanedSpRows.some((kept) => String(kept.id) === String(r.id)))
+          .map((r) => String(r.id))
+      );
+      const combined = [...cleanedSpRows, ...(data || []).filter((r) => !deletedSpIds.has(String(r.id)))];
       const uniqueMap = new Map();
       for (const r of combined) {
         if (!uniqueMap.has(r.id)) uniqueMap.set(r.id, r);
@@ -906,6 +1100,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
         isFilteredToSingleTopic,
         activeTopic,
         page: pageNumber,
+        seed: refreshSeed,
         token,
       });
     } catch (e) {
@@ -1237,9 +1432,20 @@ export async function getTrendFeedPage(params = {}, options = {}) {
         // If not matched to any active user topic, it is DISCARDED! Strictly "uske alawa kuch nhi".
       }
 
-      // Sort items within each bucket by rank_score descending
+      const compareSeededItems = (a, b) => {
+        const seenDiff = Number(Boolean(a._wasPreviouslySeen)) - Number(Boolean(b._wasPreviouslySeen));
+        if (seenDiff !== 0) return seenDiff;
+        if (refreshSeed > 0) {
+          const ha = hashSeededScore(getCanonicalPostKey(a) || a.id, refreshSeed);
+          const hb = hashSeededScore(getCanonicalPostKey(b) || b.id, refreshSeed);
+          if (hb !== ha) return hb - ha;
+        }
+        return (b.rank_score || 0) - (a.rank_score || 0);
+      };
+
+      // Sort items within each bucket (unseen first, seeded variation on refresh/reload)
       for (const bucket of topicBuckets.values()) {
-        bucket.items.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
+        bucket.items.sort(compareSeededItems);
       }
 
       const activeBuckets = Array.from(topicBuckets.values()).filter((b) => b.items.length > 0);
@@ -1255,7 +1461,11 @@ export async function getTrendFeedPage(params = {}, options = {}) {
           else if (item.content_type === "short" || item.source_url?.includes("/shorts/") || item.is_short) shorts.push(item);
           else others.push(item);
         }
-        const formatBuckets = [shorts, pins, others].filter((f) => f.length > 0);
+        const rawFormatBuckets = [shorts, pins, others].filter((f) => f.length > 0);
+        const fOffset = refreshSeed > 0 && rawFormatBuckets.length > 1 ? refreshSeed % rawFormatBuckets.length : 0;
+        const formatBuckets = fOffset > 0
+          ? [...rawFormatBuckets.slice(fOffset), ...rawFormatBuckets.slice(0, fOffset)]
+          : rawFormatBuckets;
         let hasMoreFormats = true;
         while (result.length < targetLimit && hasMoreFormats) {
           hasMoreFormats = false;
@@ -1275,9 +1485,9 @@ export async function getTrendFeedPage(params = {}, options = {}) {
 
       if (activeBuckets.length > 1) {
         // Balanced Round-Robin interleaving across all user topics
-        // Within each topic, balance formats (shorts, videos, pins) so user sees both shorts and full videos!
+        // Within each topic, balance formats (shorts, videos, pins) and rotate start topic/order on refresh!
         const prefersShorts = allKeywords.some((k) => k === "short" || k === "shorts" || k === "video");
-        const bucketQueues = activeBuckets.map((b) => {
+        const bucketQueues = activeBuckets.map((b, idx) => {
           const shorts = [];
           const others = [];
           for (const it of b.items) {
@@ -1290,12 +1500,13 @@ export async function getTrendFeedPage(params = {}, options = {}) {
             shorts,
             others,
             all: b.items,
-            nextIsShort: prefersShorts,
+            nextIsShort: refreshSeed > 0 ? (refreshSeed + idx) % 2 === 0 : prefersShorts,
           };
         });
 
         let round = 0;
         const n = bucketQueues.length;
+        const startTopicOffset = refreshSeed > 0 ? refreshSeed % n : 0;
 
         // Loop as long as targetLimit is not reached AND at least one queue has items
         while (
@@ -1305,7 +1516,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
           let progressInRound = false;
 
           for (let step = 0; step < n && result.length < targetLimit; step++) {
-            const bIndex = (round + step) % n;
+            const bIndex = (startTopicOffset + round + step) % n;
             const bq = bucketQueues[bIndex];
             if (!bq) continue;
 
@@ -1369,7 +1580,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
             p.is_country_pulse ||
             ((p.region === targetRegionUpper || p.country === targetRegionUpper) && (p.source_platform === "youtube" && !p.interest_topic)))
       );
-      countryPulsePosts.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
+      if (refreshSeed === 0) countryPulsePosts.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
       for (const post of countryPulsePosts.slice(0, 3)) {
         if (result.length < targetLimit && !isSeen(post)) {
           result.push(post);
@@ -1380,7 +1591,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
 
     // 4. Unpersonalized priority posts & community sparks
     const priorityPosts = posts.filter((p) => !p.is_user_post && p.rank_score >= 70000000 && !isSeen(p));
-    priorityPosts.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
+    if (refreshSeed === 0) priorityPosts.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
     const priorityCap = pageNumber === 1 && allTopicDefs.length > 1 ? 6 : targetLimit;
     let priCount = 0;
     for (const post of priorityPosts) {
@@ -1398,7 +1609,7 @@ export async function getTrendFeedPage(params = {}, options = {}) {
         (!isPersonalized || (p.interest_match_count && p.interest_match_count > 0)) &&
         !isSeen(p)
     );
-    communityPosts.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
+    if (refreshSeed === 0) communityPosts.sort((a, b) => (b.rank_score || 0) - (a.rank_score || 0));
     const communityCap = pageNumber === 1 ? 2 : 1;
     let commCount = 0;
     for (const post of communityPosts) {
@@ -1486,31 +1697,47 @@ export async function getTrendFeedPage(params = {}, options = {}) {
   }
 
   const unseenRows = allCandidates.filter((post) => {
-    if (pageNumber === 1 && (post.source_platform === "socialpilot" || post.is_user_post)) return true;
+    if (pageNumber === 1 && refreshSeed === 0 && (post.source_platform === "socialpilot" || post.is_user_post)) return true;
     const cKey = getCanonicalPostKey(post);
     return !seen.has(post.id) && (!cKey || !seen.has(cKey));
   });
+
+  const applyRefreshVariation = (list) => {
+    if (refreshSeed <= 0 || !Array.isArray(list) || list.length <= 1) return list;
+    return [...list].sort((a, b) => {
+      const seenDiff = Number(Boolean(a._wasPreviouslySeen)) - Number(Boolean(b._wasPreviouslySeen));
+      if (seenDiff !== 0) return seenDiff;
+      const ha = hashSeededScore(getCanonicalPostKey(a) || a.id, refreshSeed);
+      const hb = hashSeededScore(getCanonicalPostKey(b) || b.id, refreshSeed);
+      return hb - ha;
+    });
+  };
+
   let ranked;
   if (unseenRows.length >= limit) {
-    ranked = rankPosts(unseenRows);
+    ranked = applyRefreshVariation(rankPosts(unseenRows));
   } else {
-    // Put unseen items first, then backfill with previously seen items so the feed page is always dense and complete
+    // Put unseen items strictly first, then backfill with previously seen items rotated by seed
     const seenRows = allCandidates.filter((post) => {
       const cKey = getCanonicalPostKey(post);
       return seen.has(post.id) || (cKey && seen.has(cKey));
     });
-    const rankedUnseen = rankPosts(unseenRows);
-    const rankedSeen = rankPosts(seenRows);
+    const rankedUnseen = applyRefreshVariation(
+      rankPosts(unseenRows).map((p) => ({ ...p, _wasPreviouslySeen: false }))
+    );
+    const rankedSeen = applyRefreshVariation(
+      rankPosts(seenRows).map((p) => ({ ...p, _wasPreviouslySeen: true }))
+    );
     const seenSet = new Set(rankedUnseen.map((p) => p.id));
     ranked = [...rankedUnseen, ...rankedSeen.filter((p) => !seenSet.has(p.id))];
   }
 
   const deduplicatedRanked = dedupePostsByCanonicalKey(ranked);
 
-  // Take current page slice (Interleaved for 'all', ranked slice for filtered tabs)
+  // Take current page slice (Interleaved for 'all', ranked/rotated slice for filtered tabs)
   const items = dedupePostsByCanonicalKey(
     type === "all" ? interleavePinterestFeed(deduplicatedRanked, limit) : deduplicatedRanked.slice(0, limit)
-  );
+  ).map(({ _wasPreviouslySeen, ...rest }) => rest);
   const nextPage = pageNumber + 1;
 
   // Next cursor is always guaranteed for true infinite scroll

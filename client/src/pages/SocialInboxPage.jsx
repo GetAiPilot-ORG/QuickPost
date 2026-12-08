@@ -451,10 +451,30 @@ export default function SocialInboxPage() {
     };
   }, [loadInboxStream, fetchThreadForConversation]);
 
+  // Exclude items belonging to disconnected channels/accounts
+  const hasConnectedAccountsLoaded = useMemo(() => {
+    return Object.values(connectedAccounts || {}).some(
+      (entry) => entry?.connected === true || (Array.isArray(entry) && entry.length > 0)
+    );
+  }, [connectedAccounts]);
+
+  const connectedItems = useMemo(() => {
+    return items.filter((item) => {
+      if (item.accountConnected === false) return false;
+      if (hasConnectedAccountsLoaded && connectedAccounts?.[item.platform]?.connected === false) {
+        return false;
+      }
+      if (platformStatuses?.[item.platform]?.connected === false) {
+        return false;
+      }
+      return true;
+    });
+  }, [items, connectedAccounts, hasConnectedAccountsLoaded, platformStatuses]);
+
   // Derived selected item
   const selectedItem = useMemo(() => {
-    return items.find((i) => i.id === selectedItemId) || null;
-  }, [items, selectedItemId]);
+    return connectedItems.find((i) => i.id === selectedItemId) || null;
+  }, [connectedItems, selectedItemId]);
 
   useEffect(() => {
     selectedItemRef.current = selectedItem;
@@ -462,7 +482,7 @@ export default function SocialInboxPage() {
 
   // Filtered dataset
   const filteredItems = useMemo(() => {
-    return items
+    return connectedItems
       .filter((item) => {
         if (selectedPlatform !== "all" && item.platform !== selectedPlatform) return false;
         if (selectedAccount !== "all" && item.accountId !== selectedAccount && item.accountName !== selectedAccount) return false;
@@ -479,11 +499,11 @@ export default function SocialInboxPage() {
         return true;
       })
       .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-  }, [items, selectedPlatform, selectedAccount, statusFilter, searchQuery, unreadIds, starredIds]);
+  }, [connectedItems, selectedPlatform, selectedAccount, statusFilter, searchQuery, unreadIds, starredIds]);
 
   // Unique Accounts list
   const availableAccounts = useMemo(() => {
-    const pool = selectedPlatform === "all" ? items : items.filter((i) => i.platform === selectedPlatform);
+    const pool = selectedPlatform === "all" ? connectedItems : connectedItems.filter((i) => i.platform === selectedPlatform);
     const accMap = new Map();
     for (const item of pool) {
       const key = item.accountId || item.accountName;
@@ -492,7 +512,7 @@ export default function SocialInboxPage() {
       }
     }
     return Array.from(accMap.values());
-  }, [items, selectedPlatform]);
+  }, [connectedItems, selectedPlatform]);
 
   // Disconnected state
   const isAccountDisconnected = useMemo(() => {
@@ -578,8 +598,8 @@ export default function SocialInboxPage() {
     }
   };
 
-  const confirmedCount = items.filter((i) => i.replied).length;
-  const progressPercent = items.length > 0 ? Math.round((confirmedCount / items.length) * 100) : 0;
+  const confirmedCount = connectedItems.filter((i) => i.replied).length;
+  const progressPercent = connectedItems.length > 0 ? Math.round((confirmedCount / connectedItems.length) * 100) : 0;
 
   return (
     <div
@@ -604,7 +624,7 @@ export default function SocialInboxPage() {
           <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, background: "var(--canvas, #f5f1ec)", padding: "6px 12px", borderRadius: 8 }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "var(--slate)", textTransform: "uppercase" }}>Replied</span>
-              <span style={{ fontSize: 14, fontWeight: 800 }}>{confirmedCount} <span style={{ color: "var(--slate)", fontWeight: 500 }}>/ {items.length}</span></span>
+              <span style={{ fontSize: 14, fontWeight: 800 }}>{confirmedCount} <span style={{ color: "var(--slate)", fontWeight: 500 }}>/ {connectedItems.length}</span></span>
               <div style={{ width: 70, height: 6, background: "rgba(0,0,0,0.06)", borderRadius: 3, overflow: "hidden" }}>
                 <div style={{ width: `${progressPercent}%`, height: "100%", background: "var(--arc, #ff5600)" }} />
               </div>

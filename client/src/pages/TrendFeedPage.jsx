@@ -6,6 +6,7 @@ import {
   Flame,
   Search,
   RefreshCw,
+  Trash2,
   Bookmark,
   BookmarkCheck,
   Send,
@@ -92,9 +93,15 @@ import toast from "react-hot-toast";
 import { useAuth } from "../context/AuthContext";
 import apiClient from "../utils/apiClient";
 import ComposerModal from "../components/ComposerModal";
+import {
+  STARTER_TOPIC_IDS,
+  TOPIC_META,
+  insertRelatedTopicsInGrid,
+  buildInitialVisibleTopicIds,
+} from "../utils/trendTopicSuggestions";
 
 const PAGE_SIZE = 24;
-const MAX_SEEN_IDS = 50;
+const MAX_SEEN_IDS = 180;
 
 const SKELETON_HEIGHTS = [
   "h-64 sm:h-72",
@@ -337,7 +344,7 @@ export function getClientPostKey(post) {
   if (ytMatch && ytMatch[1]) {
     return `yt_${ytMatch[1]}`;
   }
-  const pinMatch = String(post.source_url || "").match(/pin\/(\d+)/i);
+  const pinMatch = String(post.source_url || "").match(/pin\/([\w-]+)/i);
   if (pinMatch && pinMatch[1]) {
     return `pin_${pinMatch[1]}`;
   }
@@ -508,11 +515,36 @@ function getPlatformMeta(platform) {
 // -----------------------------------------------------------------------------
 // REDESIGNED TREND CARD (Pinterest Style: Image-First, Exact Natural Proportions, Zero Cropping)
 // -----------------------------------------------------------------------------
+let youtubePreconnectInjected = false;
+function ensureYouTubePreconnect() {
+  if (youtubePreconnectInjected || typeof document === "undefined") return;
+  youtubePreconnectInjected = true;
+  ["https://www.youtube.com", "https://i.ytimg.com", "https://www.google.com"].forEach((href) => {
+    if (!document.head.querySelector(`link[rel="preconnect"][href="${href}"]`)) {
+      const link = document.createElement("link");
+      link.rel = "preconnect";
+      link.href = href;
+      document.head.appendChild(link);
+    }
+  });
+}
+
 function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpenDetails }) {
   const [isHovered, setIsHovered] = useState(false);
-  const [isMuted, setIsMuted] = useState(true);
+  const [isNearViewport, setIsNearViewport] = useState(false);
+  const [ytPlaying, setYtPlaying] = useState(false);
   const [imageError, setImageError] = useState(false);
+  const [mediaBoxSize, setMediaBoxSize] = useState({ w: 260, h: 450 });
+  const cardRef = useRef(null);
+  const mediaBoxRef = useRef(null);
   const videoRef = useRef(null);
+  const iframeRef = useRef(null);
+  const isHoveredRef = useRef(false);
+  const ytFallbackTimerRef = useRef(null);
+  const ytCleanTimerRef = useRef(null);
+  const ytCleanRef = useRef(false);
+  const ytHasPlayedRef = useRef(false);
+  const ytLoopLockRef = useRef(0);
 
   const videoId = (post.source_platform === "youtube" || post.target_platform === "youtube") ? getYouTubeVideoId(post) : null;
   const isPexels = post.source_platform === "pexels" && Boolean(post.video_url);
@@ -535,14 +567,157 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
   const searchVolume = post.metrics?.searchVolume || post.metrics?.formattedTraffic;
   const rank = post.metrics?.rank;
 
-  // Auto-play / pause video on hover
+  const sendYouTubeCommand = useCallback((func, args = []) => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(JSON.stringify({ event: "command", func, args }), "*");
+    } catch { }
+  }, []);
+
+  // Pre-warm nearby video cards well before hover so YouTube's initial HUD fades out cleanly before display
+  useEffect(() => {
+    if (!isVideo) return;
+    ensureYouTubePreconnect();
+    const node = cardRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setIsNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        setIsNearViewport(entry.isIntersecting);
+        if (entry.isIntersecting && mediaBoxRef.current) {
+          const rect = mediaBoxRef.current.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            setMediaBoxSize({ w: rect.width, h: rect.height });
+          }
+        }
+        if (!entry.isIntersecting && !isHoveredRef.current) {
+          if (ytFallbackTimerRef.current) {
+            clearTimeout(ytFallbackTimerRef.current);
+            ytFallbackTimerRef.current = null;
+          }
+          if (ytCleanTimerRef.current) {
+            clearTimeout(ytCleanTimerRef.current);
+            ytCleanTimerRef.current = null;
+          }
+          ytCleanRef.current = false;
+          ytHasPlayedRef.current = false;
+          setYtPlaying(false);
+        }
+      },
+      { rootMargin: "1000px 0px", threshold: 0 }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isVideo]);
+
+  // Keep player hidden behind thumbnail until YouTube's ~5s startup || HUD finishes fading, and loop via seekTo-only before end
+  useEffect(() => {
+    if (!videoId || (!isNearViewport && !isHovered)) return;
+    const onMessage = (event) => {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      try {
+        const data = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+        const info = data?.info;
+        if (
+          typeof info?.duration === "number" &&
+          typeof info?.currentTime === "number" &&
+          info.duration > 2 &&
+          info.currentTime >= info.duration - 0.45 &&
+          Date.now() - ytLoopLockRef.current > 1500
+        ) {
+          ytLoopLockRef.current = Date.now();
+          sendYouTubeCommand("seekTo", [0, true]);
+        }
+
+        const playerState =
+          data?.event === "onStateChange"
+            ? data.info
+            : info?.playerState;
+        if (typeof playerState === "number") {
+          if (playerState === 1) {
+            ytHasPlayedRef.current = true;
+            if (ytFallbackTimerRef.current) {
+              clearTimeout(ytFallbackTimerRef.current);
+              ytFallbackTimerRef.current = null;
+            }
+            if (ytCleanRef.current) {
+              setYtPlaying(true);
+            } else if (!ytCleanTimerRef.current) {
+              ytCleanTimerRef.current = setTimeout(() => {
+                ytCleanTimerRef.current = null;
+                ytCleanRef.current = true;
+                setYtPlaying(true);
+              }, 5000);
+            }
+          } else if (playerState === 0) {
+            if (ytCleanTimerRef.current) {
+              clearTimeout(ytCleanTimerRef.current);
+              ytCleanTimerRef.current = null;
+            }
+            ytCleanRef.current = false;
+            setYtPlaying(false);
+            sendYouTubeCommand("seekTo", [0, true]);
+            sendYouTubeCommand("playVideo");
+          } else if (playerState === 2 || playerState === -1) {
+            if (ytCleanTimerRef.current) {
+              clearTimeout(ytCleanTimerRef.current);
+              ytCleanTimerRef.current = null;
+            }
+            ytCleanRef.current = false;
+            setYtPlaying(false);
+          }
+        }
+      } catch { }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [videoId, isNearViewport, isHovered, sendYouTubeCommand]);
+
+  useEffect(() => () => {
+    if (ytFallbackTimerRef.current) clearTimeout(ytFallbackTimerRef.current);
+    if (ytCleanTimerRef.current) clearTimeout(ytCleanTimerRef.current);
+  }, []);
+
+  const handleCardMouseEnter = () => {
+    isHoveredRef.current = true;
+    setIsHovered(true);
+    if (mediaBoxRef.current) {
+      const r = mediaBoxRef.current.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setMediaBoxSize((prev) =>
+          Math.abs(prev.w - r.width) > 2 || Math.abs(prev.h - r.height) > 2
+            ? { w: r.width, h: r.height }
+            : prev
+        );
+      }
+    }
+    if ((isPexels || hasDirectVideo) && videoRef.current) {
+      videoRef.current.muted = true;
+      videoRef.current.play().catch(() => { });
+    }
+  };
+
+  const handleCardMouseLeave = () => {
+    isHoveredRef.current = false;
+    setIsHovered(false);
+    if ((isPexels || hasDirectVideo) && videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.muted = true;
+    }
+  };
+
+  // Keep HTML5 video state synced if mounted/updated after hover
   useEffect(() => {
     if ((!isPexels && !hasDirectVideo) || !videoRef.current) return;
     if (isHovered) {
-      videoRef.current.currentTime = 0;
+      videoRef.current.muted = true;
       videoRef.current.play().catch(() => { });
     } else {
       videoRef.current.pause();
+      videoRef.current.muted = true;
     }
   }, [isHovered, isPexels, hasDirectVideo]);
 
@@ -594,16 +769,22 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
   };
 
   const hasMedia = Boolean(imgSrc || isPexels || hasDirectVideo || videoId);
+  const ytScale = 0.56;
+  const ytHeightPx = Math.max(Math.round(mediaBoxSize.h / 0.5), mediaBoxSize.h > mediaBoxSize.w ? 920 : 360);
+  // True 16:9 desktop embed width prevents YouTube from switching to narrow/Shorts touch overlay
+  const ytWidthPx = Math.max(Math.round(mediaBoxSize.w / 0.5), Math.round(ytHeightPx * 1.78));
 
   return (
     <article
+      ref={cardRef}
       className="group relative flex flex-col w-full rounded-2xl bg-white dark:bg-[#161B22] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_3px_rgba(0,0,0,0.03)] hover:shadow-[0_12px_28px_rgba(0,0,0,0.08)] dark:hover:shadow-[0_12px_28px_rgba(0,0,0,0.4)] transition-all duration-200 overflow-hidden"
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
+      onMouseEnter={handleCardMouseEnter}
+      onMouseLeave={handleCardMouseLeave}
     >
       {/* 1. MEDIA PREVIEW (Pinterest style: Top of card, Exact Natural Size, Zero Cropping) */}
       {hasMedia ? (
         <div
+          ref={mediaBoxRef}
           className="relative w-full bg-neutral-100 dark:bg-neutral-900 cursor-pointer overflow-hidden"
           onClick={() => onOpenDetails(post)}
         >
@@ -612,9 +793,10 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
               ref={videoRef}
               src={isPexels ? post.video_url : directVideoUrl}
               poster={imgSrc}
-              muted={isMuted}
+              muted
               playsInline
               loop
+              preload={isNearViewport || isHovered ? "auto" : "metadata"}
               className="w-full h-auto block max-h-[750px] object-cover transition-transform duration-300 group-hover:scale-[1.01]"
             />
           ) : !imageFailed && imgSrc ? (
@@ -622,6 +804,16 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
               src={imgSrc}
               alt={post.title || ""}
               loading="lazy"
+              onLoad={() => {
+                const r = mediaBoxRef.current?.getBoundingClientRect();
+                if (r && r.width > 0 && r.height > 0) {
+                  setMediaBoxSize((prev) =>
+                    Math.abs(prev.w - r.width) > 2 || Math.abs(prev.h - r.height) > 2
+                      ? { w: r.width, h: r.height }
+                      : prev
+                  );
+                }
+              }}
               onError={handleImageError}
               className="w-full h-auto max-h-[650px] object-cover block transition-transform duration-300 group-hover:scale-[1.01]"
             />
@@ -639,63 +831,107 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
             </div>
           )}
 
-          {/* Pinterest-style Hover Overlay */}
-          <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none" />
-
-          {/* Top-Right: Quick Save / Bookmark Button */}
-          <div className="absolute top-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSave(post);
+          {/* Pre-warmed muted YouTube / YouTube Shorts player (auto-plays silently in viewport; reveals only after YouTube's startup || HUD fades) */}
+          {videoId && (isNearViewport || isHovered) && !isPexels && !hasDirectVideo && (
+            <iframe
+              ref={iframeRef}
+              src={`https://www.youtube.com/embed/${videoId}?enablejsapi=1&autoplay=1&mute=1&controls=0&fs=0&modestbranding=1&rel=0&playsinline=1&iv_load_policy=3&cc_load_policy=0&disablekb=1${
+                typeof window !== "undefined" && window.location?.origin
+                  ? `&origin=${encodeURIComponent(window.location.origin)}`
+                  : ""
+              }`}
+              title={post.title || "Video preview"}
+              allow="autoplay; encrypted-media; picture-in-picture"
+              onLoad={() => {
+                try {
+                  iframeRef.current?.contentWindow?.postMessage(
+                    JSON.stringify({ event: "listening", id: videoId }),
+                    "*"
+                  );
+                } catch { }
+                if (ytFallbackTimerRef.current) clearTimeout(ytFallbackTimerRef.current);
+                ytFallbackTimerRef.current = setTimeout(() => {
+                  if (!ytHasPlayedRef.current) {
+                    ytCleanRef.current = true;
+                    setYtPlaying(true);
+                  }
+                }, 6500);
               }}
-              className={`h-8 px-3 rounded-full text-xs font-bold shadow-md backdrop-blur-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer ${isSaved
-                ? "bg-amber-500 text-white hover:bg-amber-600"
-                : "bg-white/95 hover:bg-white text-neutral-900 hover:text-black dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white"
-                }`}
-              title={isSaved ? "Saved to Inspiration Board" : "Bookmark idea"}
-            >
-              {isSaved ? (
-                <>
-                  <BookmarkCheck size={13} className="fill-current text-white" />
-                  <span>Saved</span>
-                </>
-              ) : (
-                <>
-                  <Bookmark size={13} />
-                  <span>Save</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          {/* Top-Left: Platform Tag (Discrete Pill on Hover) */}
-          <div className="absolute top-2.5 left-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-            <div className="h-7 px-2.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[11px] font-medium flex items-center gap-1.5 shadow-sm pointer-events-none">
-              {platformMeta.iconSvg ? (
-                <img src={platformMeta.iconSvg} alt="" className="w-3.5 h-3.5 object-contain" />
-              ) : null}
-              <span>{platformMeta.name}</span>
-            </div>
-          </div>
-
-          {/* Bottom-Right: External Link Button */}
-          {post.source_url && (
-            <div className="absolute bottom-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
-              <button
-                type="button"
-                onClick={handleOpenSource}
-                className="p-2 rounded-full bg-white/95 hover:bg-white text-neutral-900 dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white shadow-md backdrop-blur-md transition-all active:scale-95 cursor-pointer"
-                title={`Open on ${getHost(post.source_url)}`}
-              >
-                <ArrowUpRight size={14} />
-              </button>
-            </div>
+              style={{
+                width: `${ytWidthPx}px`,
+                height: `${ytHeightPx}px`,
+                top: "50%",
+                left: "50%",
+                transform: `translate(-50%, -50%) scale(${ytScale})`,
+                transformOrigin: "center center",
+              }}
+              className={`absolute border-0 pointer-events-none transition-opacity duration-150 ${
+                isHovered && ytPlaying ? "opacity-100" : "opacity-0"
+              }`}
+            />
           )}
 
-          {/* Video Type Chip */}
-          {isYouTubeShort ? (
+          {/* Hide all overlays/icons/controls when hovering a video card so only clean video plays */}
+          {!isVideo && (
+            <>
+              <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none" />
+
+              {/* Top-Right: Quick Save / Bookmark Button */}
+              <div className="absolute top-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSave(post);
+                  }}
+                  className={`h-8 px-3 rounded-full text-xs font-bold shadow-md backdrop-blur-md transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer ${isSaved
+                    ? "bg-amber-500 text-white hover:bg-amber-600"
+                    : "bg-white/95 hover:bg-white text-neutral-900 hover:text-black dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white"
+                    }`}
+                  title={isSaved ? "Saved to Inspiration Board" : "Bookmark idea"}
+                >
+                  {isSaved ? (
+                    <>
+                      <BookmarkCheck size={13} className="fill-current text-white" />
+                      <span>Saved</span>
+                    </>
+                  ) : (
+                    <>
+                      <Bookmark size={13} />
+                      <span>Save</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Top-Left: Platform Tag (Discrete Pill on Hover) */}
+              <div className="absolute top-2.5 left-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                <div className="h-7 px-2.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[11px] font-medium flex items-center gap-1.5 shadow-sm pointer-events-none">
+                  {platformMeta.iconSvg ? (
+                    <img src={platformMeta.iconSvg} alt="" className="w-3.5 h-3.5 object-contain" />
+                  ) : null}
+                  <span>{platformMeta.name}</span>
+                </div>
+              </div>
+
+              {/* Bottom-Right: External Link Button */}
+              {post.source_url && (
+                <div className="absolute bottom-2.5 right-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                  <button
+                    type="button"
+                    onClick={handleOpenSource}
+                    className="p-2 rounded-full bg-white/95 hover:bg-white text-neutral-900 dark:bg-neutral-900/90 dark:hover:bg-neutral-900 dark:text-white shadow-md backdrop-blur-md transition-all active:scale-95 cursor-pointer"
+                    title={`Open on ${getHost(post.source_url)}`}
+                  >
+                    <ArrowUpRight size={14} />
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Static Video Type Chip (hidden on hover so only clean video plays) */}
+          {!isHovered && (isYouTubeShort ? (
             <div className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md bg-red-600/90 backdrop-blur-md text-white text-[10px] font-semibold flex items-center gap-1 shadow-sm pointer-events-none">
               <img src="/icons/youtube-color-icon.svg" alt="" className="w-3 h-3 object-contain" />
               <span>YouTube Short</span>
@@ -705,22 +941,7 @@ function TrendCard({ post, onUseIdea, onRemix, onCompose, onSave, isSaved, onOpe
               <Play size={9} className="fill-current text-white" />
               <span>{isReel ? "Short / Reel" : "Video"}</span>
             </div>
-          )}
-
-          {/* Video Sound Toggle */}
-          {(isPexels || hasDirectVideo) && isHovered && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsMuted(!isMuted);
-              }}
-              className="absolute bottom-2.5 left-20 p-1.5 rounded-full bg-black/70 hover:bg-black text-white/90 hover:text-white border border-white/20 transition-transform hover:scale-110"
-              title={isMuted ? "Unmute" : "Mute"}
-            >
-              {isMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-            </button>
-          )}
+          ))}
         </div>
       ) : post.source_platform === "google_trends" ? (
         /* Google Trends Search Surge */
@@ -1719,6 +1940,136 @@ function TrendCardSkeleton({ heightClass = "h-72" }) {
 // -----------------------------------------------------------------------------
 // HIGH-PERFORMANCE CREATOR INTEREST ONBOARDING & TUNING MODAL
 // -----------------------------------------------------------------------------
+const TOPIC_BY_ID = new Map(TREND_INTEREST_TOPICS.map((topic) => [topic.id, topic]));
+const STARTER_TOPICS = STARTER_TOPIC_IDS.map((id) => TOPIC_BY_ID.get(id)).filter(Boolean);
+
+const CARD_ACCENT_STYLES = {
+  violet: {
+    iconWrap: "bg-violet-50 text-violet-600 border-violet-200/70 dark:bg-violet-500/15 dark:text-violet-300 dark:border-violet-400/20",
+    activeIconWrap: "bg-violet-500/20 text-violet-300 border-violet-400/30 dark:bg-violet-100 dark:text-violet-700 dark:border-violet-200",
+  },
+  orange: {
+    iconWrap: "bg-orange-50 text-[#FF5600] border-orange-200/70 dark:bg-orange-500/15 dark:text-orange-300 dark:border-orange-400/20",
+    activeIconWrap: "bg-[#FF5600]/25 text-orange-300 border-orange-400/35 dark:bg-orange-100 dark:text-[#E84F00] dark:border-orange-200",
+  },
+  amber: {
+    iconWrap: "bg-amber-50 text-amber-600 border-amber-200/70 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/20",
+    activeIconWrap: "bg-amber-500/20 text-amber-300 border-amber-400/30 dark:bg-amber-100 dark:text-amber-700 dark:border-amber-200",
+  },
+  rose: {
+    iconWrap: "bg-rose-50 text-rose-600 border-rose-200/70 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-400/20",
+    activeIconWrap: "bg-rose-500/20 text-rose-300 border-rose-400/30 dark:bg-rose-100 dark:text-rose-700 dark:border-rose-200",
+  },
+  emerald: {
+    iconWrap: "bg-emerald-50 text-emerald-600 border-emerald-200/70 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-400/20",
+    activeIconWrap: "bg-emerald-500/20 text-emerald-300 border-emerald-400/30 dark:bg-emerald-100 dark:text-emerald-700 dark:border-emerald-200",
+  },
+  pink: {
+    iconWrap: "bg-pink-50 text-pink-600 border-pink-200/70 dark:bg-pink-500/15 dark:text-pink-300 dark:border-pink-400/20",
+    activeIconWrap: "bg-pink-500/20 text-pink-300 border-pink-400/30 dark:bg-pink-100 dark:text-pink-700 dark:border-pink-200",
+  },
+  sky: {
+    iconWrap: "bg-sky-50 text-sky-600 border-sky-200/70 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-400/20",
+    activeIconWrap: "bg-sky-500/20 text-sky-300 border-sky-400/30 dark:bg-sky-100 dark:text-sky-700 dark:border-sky-200",
+  },
+  teal: {
+    iconWrap: "bg-teal-50 text-teal-600 border-teal-200/70 dark:bg-teal-500/15 dark:text-teal-300 dark:border-teal-400/20",
+    activeIconWrap: "bg-teal-500/20 text-teal-300 border-teal-400/30 dark:bg-teal-100 dark:text-teal-700 dark:border-teal-200",
+  },
+  cyan: {
+    iconWrap: "bg-cyan-50 text-cyan-600 border-cyan-200/70 dark:bg-cyan-500/15 dark:text-cyan-300 dark:border-cyan-400/20",
+    activeIconWrap: "bg-cyan-500/20 text-cyan-300 border-cyan-400/30 dark:bg-cyan-100 dark:text-cyan-700 dark:border-cyan-200",
+  },
+  indigo: {
+    iconWrap: "bg-indigo-50 text-indigo-600 border-indigo-200/70 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-400/20",
+    activeIconWrap: "bg-indigo-500/20 text-indigo-300 border-indigo-400/30 dark:bg-indigo-100 dark:text-indigo-700 dark:border-indigo-200",
+  },
+  slate: {
+    iconWrap: "bg-neutral-100 text-neutral-700 border-neutral-200/80 dark:bg-neutral-500/15 dark:text-neutral-300 dark:border-neutral-400/20",
+    activeIconWrap: "bg-[#FF5600] text-white border-[#FF5600]",
+  },
+};
+
+function useOnboardingGridCols() {
+  const [cols, setCols] = useState(() =>
+    typeof window !== "undefined" && window.innerWidth < 640 ? 2 : 3
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const mq = window.matchMedia("(min-width: 640px)");
+    const update = () => setCols(mq.matches ? 3 : 2);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  return cols;
+}
+
+function OnboardingTopicCard({
+  topic,
+  isSelected,
+  animateEntrance = false,
+  onClick,
+}) {
+  const Icon = topic.icon;
+  const meta = TOPIC_META[topic.id] || { subtitle: topic.category, accent: "orange" };
+  const accent = CARD_ACCENT_STYLES[meta.accent] || CARD_ACCENT_STYLES.orange;
+
+  return (
+    <motion.button
+      layout
+      type="button"
+      initial={animateEntrance ? { opacity: 0, scale: 0.94, y: 8 } : false}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.94 }}
+      whileTap={{ scale: 0.97 }}
+      transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+      onClick={onClick}
+      aria-pressed={isSelected}
+      className={`group relative flex flex-col justify-between p-3.5 rounded-2xl border text-left transition-all duration-150 cursor-pointer select-none overflow-hidden ${
+        isSelected
+          ? "bg-[#FFF5EF] dark:bg-[#FF5600]/[0.16] text-neutral-950 dark:text-white border-[#FF5600] ring-2 ring-[#FF5600]/25 shadow-[0_10px_24px_-8px_rgba(255,86,0,0.3)]"
+          : "bg-white dark:bg-[#191F2C] text-neutral-900 dark:text-neutral-100 border-neutral-200 dark:border-white/[0.08] hover:border-neutral-300 dark:hover:border-white/[0.2] hover:-translate-y-0.5 hover:shadow-[0_10px_24px_-10px_rgba(17,17,17,0.12)]"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2 w-full">
+        <div
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center flex-shrink-0 transition-all duration-150 group-hover:scale-105 ${
+            isSelected
+              ? "bg-[#FF5600] text-white border-[#FF5600] shadow-[0_4px_12px_rgba(255,86,0,0.35)]"
+              : accent.iconWrap
+          }`}
+        >
+          {Icon ? <Icon size={17} strokeWidth={2.1} /> : <span className="text-base">{topic.emoji}</span>}
+        </div>
+
+        {isSelected && (
+          <span className="w-5 h-5 rounded-full inline-flex items-center justify-center flex-shrink-0 bg-[#FF5600] text-white shadow-xs">
+            <Check size={11} strokeWidth={3} />
+          </span>
+        )}
+      </div>
+
+      <div className="mt-3 min-w-0">
+        <h4 className="text-[13px] sm:text-[13.5px] font-bold tracking-[-0.015em] leading-snug truncate">
+          {topic.label}
+        </h4>
+        <p
+          className={`text-[11px] mt-0.5 truncate leading-tight ${
+            isSelected
+              ? "text-[#C2410C] dark:text-orange-200 font-medium"
+              : "text-neutral-500 dark:text-neutral-400"
+          }`}
+        >
+          {meta.subtitle}
+        </p>
+      </div>
+    </motion.button>
+  );
+}
+
 function CreatorInterestModal({
   isOpen,
   mode = "onboarding", // "onboarding" | "tune"
@@ -1728,7 +2079,9 @@ function CreatorInterestModal({
   onSkip,
   onClose,
 }) {
+  const gridCols = useOnboardingGridCols();
   const [localTopicIds, setLocalTopicIds] = useState(initialTopicIds);
+  const [visibleTopicIds, setVisibleTopicIds] = useState(STARTER_TOPIC_IDS);
   const [localProfile, setLocalProfile] = useState(() => ({
     work: initialProfile?.work || "",
     interests: initialProfile?.interests || "",
@@ -1737,21 +2090,40 @@ function CreatorInterestModal({
 
   useEffect(() => {
     if (isOpen) {
-      setLocalTopicIds(initialTopicIds || []);
+      const seedIds = Array.isArray(initialTopicIds) ? initialTopicIds : [];
+      setLocalTopicIds(seedIds);
+      setVisibleTopicIds(buildInitialVisibleTopicIds(seedIds, gridCols));
       setLocalProfile({
         work: initialProfile?.work || "",
         interests: initialProfile?.interests || "",
         goal: initialProfile?.goal || "",
       });
     }
-  }, [isOpen, initialTopicIds, initialProfile, mode]);
+  }, [isOpen, initialTopicIds, initialProfile, mode, gridCols]);
 
   if (!isOpen) return null;
 
-  const toggleTopic = (topicId) => {
-    setLocalTopicIds((prev) =>
-      prev.includes(topicId) ? prev.filter((id) => id !== topicId) : [...prev, topicId]
+  const handleToggleTopic = (topicId) => {
+    const isCurrentlySelected = localTopicIds.includes(topicId);
+    if (isCurrentlySelected) {
+      // Unselecting a topic leaves all other selected and visible topics completely intact
+      setLocalTopicIds((prev) => prev.filter((id) => id !== topicId));
+      return;
+    }
+
+    setLocalTopicIds((prev) => (prev.includes(topicId) ? prev : [...prev, topicId]));
+    setVisibleTopicIds((prev) =>
+      insertRelatedTopicsInGrid({
+        visibleIds: prev,
+        clickedTopicId: topicId,
+        gridCols,
+      })
     );
+  };
+
+  const handleClearPicks = () => {
+    setLocalTopicIds([]);
+    setVisibleTopicIds(STARTER_TOPIC_IDS);
   };
 
   const handleSave = (e) => {
@@ -1760,6 +2132,7 @@ function CreatorInterestModal({
   };
 
   const isTune = mode === "tune";
+  const visibleTopics = visibleTopicIds.map((id) => TOPIC_BY_ID.get(id)).filter(Boolean);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5">
@@ -1770,46 +2143,42 @@ function CreatorInterestModal({
         exit={{ opacity: 0 }}
         transition={{ duration: 0.18 }}
         onClick={onClose || onSkip}
-        className="fixed inset-0 bg-black/75 backdrop-blur-sm"
+        className="fixed inset-0 bg-black/60 backdrop-blur-[6px]"
       />
 
-      {/* Modal Container: Compact width for Tune modal, wide for topic niches */}
+      {/* Modal Container */}
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 14 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.96, y: 10 }}
-        transition={{ duration: 0.18, ease: "easeOut" }}
-        className={`relative w-full ${isTune ? "max-w-lg" : "max-w-3xl"
-          } max-h-[90vh] sm:max-h-[85vh] bg-white dark:bg-[#12161F] rounded-3xl border border-black/[0.08] dark:border-white/[0.12] shadow-[0_20px_60px_rgba(0,0,0,0.3)] flex flex-col z-10 overflow-hidden text-neutral-900 dark:text-neutral-100`}
+        transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+        className={`relative w-full ${
+          isTune ? "max-w-lg" : "max-w-[700px]"
+        } max-h-[90vh] sm:max-h-[88vh] bg-white dark:bg-[#11151F] rounded-[24px] border border-neutral-200 dark:border-white/[0.1] shadow-[0_28px_80px_-16px_rgba(0,0,0,0.28)] flex flex-col z-10 overflow-hidden text-neutral-900 dark:text-neutral-100`}
       >
-        {/* Glowing Top Brand Rainbow Line */}
-        <div className="h-1.5 w-full bg-gradient-to-r from-amber-400 via-orange-500 to-rose-500 shadow-[0_2px_10px_rgba(245,158,11,0.35)] flex-shrink-0" />
-
         {/* Header */}
-        <div className="relative px-5 sm:px-6 py-3.5 sm:py-4 border-b border-black/[0.06] dark:border-white/[0.08] flex-shrink-0 bg-neutral-50/70 dark:bg-white/[0.02]">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-xl sm:text-2xl font-black text-neutral-900 dark:text-neutral-100 tracking-tight leading-snug">
-                {isTune ? "Tune Your Inspiration Feed" : "What topics do you create or love?"}
-              </h2>
-            </div>
+        <div className="relative px-5 sm:px-7 py-4 sm:py-5 border-b border-neutral-100 dark:border-white/[0.07] bg-white dark:bg-[#11151F] flex-shrink-0">
+          <div className="flex items-center justify-between gap-4">
+            <h2 className="text-[20px] sm:text-[23px] font-extrabold tracking-[-0.03em] text-neutral-950 dark:text-white leading-tight">
+              {isTune ? "Tune your inspiration feed" : "What topics do you create or love?"}
+            </h2>
+
             <button
               type="button"
               onClick={onClose || onSkip}
-              className="p-2 rounded-xl text-neutral-400 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors flex-shrink-0 cursor-pointer"
+              className="w-8 h-8 rounded-full inline-flex items-center justify-center text-neutral-400 hover:text-neutral-900 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-white/[0.08] transition-colors flex-shrink-0 cursor-pointer"
               title="Close"
             >
-              <X size={18} />
+              <X size={17} />
             </button>
           </div>
         </div>
 
         {/* Modal Body */}
         {isTune ? (
-          /* Tune Button View: Clean, compact 3 inputs without secondary lines or card boxes (Original UI) */
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 custom-scrollbar overscroll-contain">
+          <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-5 space-y-4 custom-scrollbar overscroll-contain">
             <div>
-              <label className="block text-xs sm:text-[13px] font-normal text-neutral-700 dark:text-neutral-300 mb-1.5">
+              <label className="block text-[12px] font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5">
                 Your creator / brand role
               </label>
               <input
@@ -1817,12 +2186,12 @@ function CreatorInterestModal({
                 value={localProfile.work || ""}
                 onChange={(e) => setLocalProfile((cur) => ({ ...cur, work: e.target.value }))}
                 placeholder="e.g. AI SaaS Founder, YouTube Creator, Agency Lead"
-                className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-white/[0.04] border border-neutral-300 dark:border-white/10 text-xs sm:text-[13px] font-normal text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/15 transition-all"
+                className="w-full h-10 px-3.5 rounded-xl bg-neutral-50 dark:bg-white/[0.04] border border-neutral-200 dark:border-white/10 text-[13px] text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 outline-none focus:bg-white dark:focus:bg-white/[0.06] focus:border-neutral-900 dark:focus:border-white/30 transition-all"
               />
             </div>
 
             <div>
-              <label className="block text-xs sm:text-[13px] font-normal text-neutral-700 dark:text-neutral-300 mb-1.5">
+              <label className="block text-[12px] font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5">
                 Additional custom keywords (comma-separated)
               </label>
               <input
@@ -1830,12 +2199,12 @@ function CreatorInterestModal({
                 value={localProfile.interests || ""}
                 onChange={(e) => setLocalProfile((cur) => ({ ...cur, interests: e.target.value }))}
                 placeholder="e.g. prompt engineering, notion templates, blender tutorials"
-                className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-white/[0.04] border border-neutral-300 dark:border-white/10 text-xs sm:text-[13px] font-normal text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/15 transition-all"
+                className="w-full h-10 px-3.5 rounded-xl bg-neutral-50 dark:bg-white/[0.04] border border-neutral-200 dark:border-white/10 text-[13px] text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 outline-none focus:bg-white dark:focus:bg-white/[0.06] focus:border-neutral-900 dark:focus:border-white/30 transition-all"
               />
             </div>
 
             <div>
-              <label className="block text-xs sm:text-[13px] font-normal text-neutral-700 dark:text-neutral-300 mb-1.5">
+              <label className="block text-[12px] font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5">
                 Preferred content formats
               </label>
               <input
@@ -1843,116 +2212,94 @@ function CreatorInterestModal({
                 value={localProfile.goal || ""}
                 onChange={(e) => setLocalProfile((cur) => ({ ...cur, goal: e.target.value }))}
                 placeholder="e.g. 30s Viral Reels, Carousels, Twitter/X Threads"
-                className="w-full h-10 px-3.5 rounded-xl bg-white dark:bg-white/[0.04] border border-neutral-300 dark:border-white/10 text-xs sm:text-[13px] font-normal text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 outline-none focus:border-amber-500/60 focus:ring-2 focus:ring-amber-500/15 transition-all"
+                className="w-full h-10 px-3.5 rounded-xl bg-neutral-50 dark:bg-white/[0.04] border border-neutral-200 dark:border-white/10 text-[13px] text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 outline-none focus:bg-white dark:focus:bg-white/[0.06] focus:border-neutral-900 dark:focus:border-white/30 transition-all"
               />
             </div>
           </div>
         ) : (
-          /* First-Time Visit Onboarding: Strictly Topic Niches */
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 custom-scrollbar space-y-4 overscroll-contain">
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
-              {TREND_INTEREST_TOPICS.map((topic) => {
-                const isSelected = localTopicIds.includes(topic.id);
-                return (
-                  <button
+          <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-5 custom-scrollbar overscroll-contain">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <AnimatePresence initial={false}>
+                {visibleTopics.map((topic) => (
+                  <OnboardingTopicCard
                     key={topic.id}
-                    type="button"
-                    onClick={() => toggleTopic(topic.id)}
-                    className={`relative flex items-center gap-3 p-3 rounded-2xl border text-left transition-all duration-150 active:scale-[0.98] hover:-translate-y-0.5 group overflow-hidden cursor-pointer select-none ${isSelected
-                      ? "bg-gradient-to-br from-amber-500/15 via-orange-500/10 to-rose-500/5 dark:from-amber-400/20 dark:via-orange-400/10 dark:to-transparent border-amber-500/60 dark:border-amber-400/50 shadow-[0_4px_16px_rgba(245,158,11,0.14)]"
-                      : "bg-neutral-50/70 dark:bg-white/[0.03] text-neutral-700 dark:text-neutral-300 border-black/[0.06] dark:border-white/[0.07] hover:border-black/[0.15] dark:hover:border-white/[0.15] hover:bg-neutral-100/80 dark:hover:bg-white/[0.05]"
-                      }`}
-                  >
-                    {/* Professional Vector Icon Container */}
-                    <div
-                      className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 transition-all duration-150 group-hover:scale-105 ${isSelected
-                        ? "bg-gradient-to-br from-amber-500/20 via-orange-500/20 to-rose-500/20 text-orange-600 dark:text-orange-400 border border-orange-500/30 shadow-xs"
-                        : "bg-black/[0.04] dark:bg-white/[0.06] text-neutral-600 dark:text-neutral-400 group-hover:text-neutral-900 dark:group-hover:text-white border border-black/[0.04] dark:border-white/[0.04]"
-                        }`}
-                    >
-                      {topic.icon ? (
-                        <topic.icon size={19} strokeWidth={2} className="transition-transform duration-150" />
-                      ) : (
-                        <span className="text-lg">{topic.emoji}</span>
-                      )}
-                    </div>
-
-                    {/* Topic Details */}
-                    <div className="min-w-0 flex-1">
-                      <h4
-                        className={`text-xs font-bold truncate leading-snug transition-colors ${isSelected
-                          ? "text-neutral-950 dark:text-white"
-                          : "text-neutral-800 dark:text-neutral-200"
-                          }`}
-                      >
-                        {topic.label}
-                      </h4>
-                    </div>
-
-                    {/* Tactile Checkbox Pill with Instant CSS Animation */}
-                    <div
-                      className={`w-5 h-5 rounded-full flex items-center justify-center flex-shrink-0 transition-all duration-150 ${isSelected
-                        ? "bg-gradient-to-tr from-amber-500 to-orange-500 text-white shadow-xs scale-100"
-                        : "border-2 border-black/[0.15] dark:border-white/[0.15] opacity-50 group-hover:opacity-100 group-hover:border-amber-500/60 scale-95"
-                        }`}
-                    >
-                      {isSelected && (
-                        <Check size={11} strokeWidth={3} className="transition-transform duration-150" />
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
+                    topic={topic}
+                    animateEntrance={!STARTER_TOPIC_IDS.includes(topic.id)}
+                    isSelected={localTopicIds.includes(topic.id)}
+                    onClick={() => handleToggleTopic(topic.id)}
+                  />
+                ))}
+              </AnimatePresence>
             </div>
           </div>
         )}
 
         {/* Sticky Footer */}
-        <div className="p-3.5 sm:px-6 sm:py-3.5 border-t border-black/[0.06] dark:border-white/[0.08] bg-neutral-50/95 dark:bg-[#12161F]/95 flex items-center justify-between gap-3 flex-shrink-0">
-          <div className="flex items-center gap-2.5">
+        <div className="px-5 sm:px-7 py-3.5 border-t border-neutral-100 dark:border-white/[0.07] bg-white/95 dark:bg-[#11151F]/95 flex items-center justify-between gap-3 flex-shrink-0">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={isTune ? (onClose || onSkip) : onSkip}
-              className="text-xs font-semibold text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white px-2 py-1 rounded-lg transition-colors cursor-pointer"
+              className="text-[13px] font-semibold text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white py-1 rounded-lg transition-colors cursor-pointer"
             >
               {isTune ? "Cancel" : "Skip for now"}
             </button>
+            {!isTune && localTopicIds.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearPicks}
+                className="text-[12px] font-medium text-neutral-400 hover:text-neutral-800 dark:hover:text-white py-1 transition-colors cursor-pointer"
+              >
+                Clear ({localTopicIds.length})
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-3">
-            {/* Visual Progress Meter (Onboarding mode only) */}
+          <div className="flex items-center gap-3.5">
             {!isTune && (
               <div className="hidden sm:flex items-center gap-2">
-                <div className="w-20 h-1.5 bg-neutral-200 dark:bg-neutral-800 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-amber-500 to-orange-500 rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min((localTopicIds.length / 3) * 100, 100)}%` }}
-                  />
+                <div className="flex items-center gap-1">
+                  {[1, 2, 3].map((step) => (
+                    <span
+                      key={step}
+                      className={`h-1.5 w-4 rounded-full transition-colors duration-200 ${
+                        localTopicIds.length >= step
+                          ? localTopicIds.length >= 3
+                            ? "bg-emerald-500"
+                            : "bg-[#FF5600]"
+                          : "bg-neutral-200 dark:bg-white/[0.12]"
+                      }`}
+                    />
+                  ))}
                 </div>
                 {localTopicIds.length >= 3 ? (
-                  <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
-                    <CheckCircle2 size={12} className="text-emerald-500" />
+                  <span className="text-[12px] font-semibold text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
+                    <CheckCircle2 size={13} className="text-emerald-500" />
                     <span>Ready ({localTopicIds.length})</span>
                   </span>
                 ) : (
-                  <span className="text-[11px] font-medium text-neutral-400">
-                    {localTopicIds.length} / 3 recommended
+                  <span className="text-[12px] font-medium text-neutral-400">
+                    {localTopicIds.length} / 3 picked
                   </span>
                 )}
               </div>
             )}
 
-            {/* Gradient CTA Button */}
             <button
               type="button"
+              disabled={!isTune && localTopicIds.length === 0}
               onClick={handleSave}
-              className="relative h-10 px-6 rounded-xl bg-gradient-to-r from-[#FF5600] via-[#FF6D1A] to-[#F59E0B] hover:from-[#FF6A1A] hover:via-[#FF7D2B] hover:to-[#FBBF24] text-white text-[13px] font-bold tracking-wide shadow-[0_4px_18px_rgba(255,86,0,0.32)] hover:shadow-[0_6px_22px_rgba(255,86,0,0.45)] border border-white/20 transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2 group cursor-pointer"
+              className={`h-10 px-5 rounded-xl text-[13px] font-bold tracking-[-0.01em] transition-all duration-150 inline-flex items-center gap-2 group ${
+                !isTune && localTopicIds.length === 0
+                  ? "bg-neutral-100 text-neutral-400 dark:bg-white/[0.06] dark:text-neutral-500 cursor-not-allowed"
+                  : "bg-[#FF5600] hover:bg-[#E84F00] text-white shadow-[0_8px_20px_-4px_rgba(255,86,0,0.45)] active:scale-[0.98] cursor-pointer"
+              }`}
             >
               <span>{isTune ? "Save & Apply Tuning" : "Personalize Feed"}</span>
               <ArrowRight
                 size={14}
                 strokeWidth={2.5}
-                className="text-white/90 group-hover:translate-x-1 transition-transform duration-200"
+                className="transition-transform duration-200 group-hover:translate-x-0.5"
               />
             </button>
           </div>
@@ -1992,6 +2339,7 @@ export default function TrendFeedPage() {
   // Feed State
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [resettingFeed, setResettingFeed] = useState(false);
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [error, setError] = useState("");
 
@@ -2133,6 +2481,9 @@ export default function TrendFeedPage() {
   const cursorRef = useRef(null);
   const seenRef = useRef(new Set());
   const loadRequestIdRef = useRef(0);
+  const refreshSeedRef = useRef(
+    Math.floor(((Date.now() % 1000000) + Math.random() * 1000)) || 1
+  );
 
   // Stable refs to eliminate infinite re-render loops in loadPage and effects
   const recentDbSearchesRef = useRef(recentDbSearches);
@@ -2189,7 +2540,12 @@ export default function TrendFeedPage() {
   // Load localStorage state & First-time visit onboarding
   useEffect(() => {
     try {
-      seenRef.current = new Set(JSON.parse(localStorage.getItem(seenStorageKey) || "[]"));
+      const storedSeen = JSON.parse(localStorage.getItem(seenStorageKey) || "[]");
+      const cleanSeen = Array.isArray(storedSeen)
+        ? storedSeen.filter((s) => s && !String(s).startsWith("http") && String(s).length <= 80).slice(-MAX_SEEN_IDS)
+        : [];
+      seenRef.current = new Set(cleanSeen);
+      localStorage.setItem(seenStorageKey, JSON.stringify(cleanSeen));
     } catch {
       seenRef.current = new Set();
     }
@@ -2227,6 +2583,18 @@ export default function TrendFeedPage() {
   // Load user's saved trend preferences & search history strictly for this specific user from Supabase DB
   useEffect(() => {
     let isMounted = true;
+    let onboardingTimer = null;
+
+    const scheduleOnboarding = () => {
+      if (!isMounted || onboardingTriggeredRef.current) return;
+      if (onboardingTimer) clearTimeout(onboardingTimer);
+      onboardingTimer = setTimeout(() => {
+        if (!isMounted || onboardingTriggeredRef.current) return;
+        onboardingTriggeredRef.current = true;
+        setInterestModalMode("onboarding");
+        setShowInterestModal(true);
+      }, 250);
+    };
 
     async function loadDbPreferences() {
       try {
@@ -2271,39 +2639,26 @@ export default function TrendFeedPage() {
         } else {
           // DB ME USKA INTEREST KHALI H: Clean slate strictly for this user
           setSelectedTopicIds([]);
+          selectedTopicIdsRef.current = [];
           setProfile(emptyProfile());
           setDraftProfile(emptyProfile());
+          profileRef.current = emptyProfile();
           const searches = Array.isArray(dbPrefs?.recentSearches) ? sanitizeRecentSearches(dbPrefs.recentSearches) : [];
           setRecentDbSearches(searches);
+          recentDbSearchesRef.current = searches;
           try {
             localStorage.removeItem(onboardingStorageKey);
             localStorage.removeItem(profileStorageKey);
           } catch { }
 
-          if (!onboardingTriggeredRef.current) {
-            onboardingTriggeredRef.current = true;
-            const timer = setTimeout(() => {
-              if (isMounted) {
-                setInterestModalMode("onboarding");
-                setShowInterestModal(true);
-              }
-            }, 300);
-            return () => clearTimeout(timer);
-          }
+          scheduleOnboarding();
           loadPage({ reset: true, overrideProfile: emptyProfile() });
         }
       } catch (err) {
         // Fallback to per-user localStorage check if network / auth fails
         const userLocalOnboarded = localStorage.getItem(onboardingStorageKey);
-        if (userLocalOnboarded !== "true" && !onboardingTriggeredRef.current) {
-          onboardingTriggeredRef.current = true;
-          const timer = setTimeout(() => {
-            if (isMounted) {
-              setInterestModalMode("onboarding");
-              setShowInterestModal(true);
-            }
-          }, 300);
-          return () => clearTimeout(timer);
+        if (userLocalOnboarded !== "true") {
+          scheduleOnboarding();
         }
       }
     }
@@ -2314,21 +2669,15 @@ export default function TrendFeedPage() {
       } else {
         // Anonymous visitor first-time check
         const anonOnboarded = localStorage.getItem(onboardingStorageKey);
-        if (anonOnboarded !== "true" && !onboardingTriggeredRef.current) {
-          onboardingTriggeredRef.current = true;
-          const timer = setTimeout(() => {
-            if (isMounted) {
-              setInterestModalMode("onboarding");
-              setShowInterestModal(true);
-            }
-          }, 300);
-          return () => clearTimeout(timer);
+        if (anonOnboarded !== "true") {
+          scheduleOnboarding();
         }
       }
     }
 
     return () => {
       isMounted = false;
+      if (onboardingTimer) clearTimeout(onboardingTimer);
     };
   }, [user?.userId, user?.email, authLoading, profileStorageKey, onboardingStorageKey]);
 
@@ -2461,11 +2810,18 @@ export default function TrendFeedPage() {
 
   const rememberSeen = useCallback(
     (posts) => {
-      const seen = seenRef.current;
+      const seen = new Set(
+        Array.from(seenRef.current).filter((item) => item && !String(item).startsWith("http") && String(item).length <= 80)
+      );
       posts.forEach((post) => {
-        if (post?.id) seen.add(String(post.id));
+        const idStr = post?.id ? String(post.id) : "";
+        if (idStr && !idStr.startsWith("http") && idStr.length <= 80) {
+          seen.add(idStr);
+        }
         const cKey = getClientPostKey(post);
-        if (cKey) seen.add(cKey);
+        if (cKey && !cKey.startsWith("http") && cKey.length <= 80) {
+          seen.add(cKey);
+        }
       });
       const trimmed = Array.from(seen).slice(-MAX_SEEN_IDS);
       seenRef.current = new Set(trimmed);
@@ -2520,6 +2876,10 @@ export default function TrendFeedPage() {
           .filter(Boolean)
           .join(",");
 
+        const compactSeen = Array.from(seenRef.current)
+          .filter((item) => item && !String(item).startsWith("http") && String(item).length <= 80)
+          .slice(-60);
+
         const params = {
           limit: PAGE_SIZE,
           page: targetPage,
@@ -2528,7 +2888,8 @@ export default function TrendFeedPage() {
           category: activeNiche,
           region: activeRegion,
           search: activeSearch || undefined,
-          seen: Array.from(seenRef.current).slice(-20).join(",") || undefined,
+          seed: refreshSeedRef.current || undefined,
+          seen: compactSeen.join(",") || undefined,
         };
 
         if (!activeSearch) {
@@ -2595,8 +2956,8 @@ export default function TrendFeedPage() {
     (rawTerm, registerTopic = true) => {
       const term = String(rawTerm || "").trim().replace(/^#/, "");
       if (!term || term.length < 2) return;
-      // Ek baar search karne ke baad input ko khali rakho taaki naya topic search kar sakein
-      setSearchQuery("");
+      // Keep searched term visible inside the input until the user clears it
+      setSearchQuery(term);
       setDebouncedSearch(term);
       debouncedSearchRef.current = term;
       setSelectedTopicFilter(null);
@@ -2622,7 +2983,8 @@ export default function TrendFeedPage() {
     selectedTopicFilterRef.current = null;
     pageRef.current = 1;
     cursorRef.current = null;
-    seenRef.current = new Set();
+    refreshSeedRef.current =
+      ((refreshSeedRef.current || 1) + 1 + Math.floor(Math.random() * 97)) % 1000000 || 1;
     setItems([]);
     loadPage({ reset: true, overrideSearch: "", overrideTopic: null });
   }, [loadPage]);
@@ -2748,6 +3110,87 @@ export default function TrendFeedPage() {
     setItems([]);
     loadPage({ reset: true, overrideFormat: "all", overrideTopic: null, overrideSearch: "" });
   }, [loadPage]);
+
+  // Reset all user interest topics, searches, tuning, and reload clean general trend feed
+  const handleResetFeed = useCallback(async () => {
+    if (resettingFeed) return;
+    setResettingFeed(true);
+    try {
+      if (user?.userId || user?.id || user?.email) {
+        try {
+          await apiClient.delete("/api/trends/preferences");
+        } catch (err) {
+          console.warn("[TREND-FEED] Could not reset preferences in database:", err?.message);
+        }
+      }
+
+      try {
+        localStorage.removeItem(profileStorageKey);
+        localStorage.removeItem(onboardingStorageKey);
+        localStorage.removeItem(dismissedSuggestionsStorageKey);
+        localStorage.removeItem(seenStorageKey);
+      } catch { }
+
+      const freshProfile = emptyProfile();
+      setSelectedTopicIds([]);
+      selectedTopicIdsRef.current = [];
+      setRecentDbSearches([]);
+      recentDbSearchesRef.current = [];
+      setProfile(freshProfile);
+      setDraftProfile(freshProfile);
+      profileRef.current = freshProfile;
+      setDismissedSuggestions(new Set());
+      dismissedSuggestionsRef.current = new Set();
+      setActiveTunedFilter(null);
+      activeTunedFilterRef.current = null;
+      setSelectedTopicFilter(null);
+      selectedTopicFilterRef.current = null;
+      setSearchQuery("");
+      setDebouncedSearch("");
+      debouncedSearchRef.current = "";
+      setSelectedFormat("all");
+      selectedFormatRef.current = "all";
+      setSelectedNiche("all");
+      selectedNicheRef.current = "all";
+      setFeedMode("personalized");
+      feedModeRef.current = "personalized";
+      onboardingTriggeredRef.current = false;
+
+      seenRef.current = new Set();
+      pageRef.current = 1;
+      cursorRef.current = null;
+      refreshSeedRef.current =
+        ((refreshSeedRef.current || 1) + 1 + Math.floor(Math.random() * 97)) % 1000000 || 1;
+      setItems([]);
+
+      // Immediately open the topic onboarding modal so user can pick fresh interests right after reset
+      onboardingTriggeredRef.current = true;
+      setInterestModalMode("onboarding");
+      setShowInterestModal(true);
+
+      toast.success("All interest topics reset!");
+      await loadPage({
+        reset: true,
+        overrideProfile: freshProfile,
+        overrideTopic: null,
+        overrideSearch: "",
+        overrideFormat: "all",
+        overrideMode: "personalized",
+      });
+    } finally {
+      setResettingFeed(false);
+    }
+  }, [
+    resettingFeed,
+    user?.userId,
+    user?.id,
+    user?.email,
+    profileStorageKey,
+    onboardingStorageKey,
+    dismissedSuggestionsStorageKey,
+    seenStorageKey,
+    loadPage,
+  ]);
 
   const handleSaveInterests = async (nextSelectedTopicIds = selectedTopicIds, updatedProfile = draftProfile) => {
     const isTuneModal = interestModalMode === "tune";
@@ -2952,7 +3395,13 @@ export default function TrendFeedPage() {
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setSearchQuery(val);
+              if (!val.trim() && debouncedSearchRef.current) {
+                handleClearSearch();
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
@@ -2962,12 +3411,12 @@ export default function TrendFeedPage() {
             placeholder="Search topics, creators, hooks..."
             className="w-full h-8 sm:h-9 pl-8 pr-7 rounded-xl bg-white dark:bg-[#161B22] border border-black/[0.08] dark:border-white/[0.08] text-xs font-normal text-neutral-900 dark:text-white placeholder:text-neutral-400 shadow-sm outline-none focus:border-neutral-400 dark:focus:border-neutral-600 transition-all"
           />
-          {searchQuery && (
+          {(searchQuery || debouncedSearch) && (
             <button
               type="button"
-              onClick={() => setSearchQuery("")}
+              onClick={handleClearSearch}
               className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 p-0.5 cursor-pointer"
-              title="Clear input"
+              title="Clear search"
             >
               <X size={12} />
             </button>
@@ -3075,7 +3524,8 @@ export default function TrendFeedPage() {
         <button
           type="button"
           onClick={() => {
-            seenRef.current.clear();
+            refreshSeedRef.current =
+              ((refreshSeedRef.current || 1) + 1 + Math.floor(Math.random() * 97)) % 1000000 || 1;
             pageRef.current = 1;
             cursorRef.current = null;
             loadPage({ reset: true });
@@ -3188,29 +3638,6 @@ export default function TrendFeedPage() {
             )}
           </div>
 
-          {/* Search Active Status Banner */}
-          {debouncedSearch && (
-            <div className="flex items-center justify-between px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200/60 dark:border-sky-800/50 text-xs">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Search size={12} className="text-sky-600 dark:text-sky-400 flex-shrink-0" />
-                <span className="text-neutral-600 dark:text-neutral-300 text-[11px]">Searching</span>
-                <span className="font-bold text-neutral-900 dark:text-white truncate text-[11px]">"{debouncedSearch}"</span>
-                {items.length > 0 && (
-                  <span className="text-[10px] font-semibold text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
-                    • {items.length} results
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={handleClearSearch}
-                className="text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:underline px-1.5 py-0.5 transition-colors flex-shrink-0 cursor-pointer"
-              >
-                Clear
-              </button>
-            </div>
-          )}
-
           {/* Tuned Filter Active Status Banner */}
           {activeTunedFilter && !debouncedSearch && (
             <div className="flex items-center justify-between px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/60 dark:border-amber-800/50 text-xs mt-1.5">
@@ -3244,9 +3671,10 @@ export default function TrendFeedPage() {
         </div>
 
         {/* 2B. USER'S CURATED & SEARCHED TOPICS RAIL */}
-        {(totalTopicsCount > 0 || Boolean(debouncedSearch) || Boolean(activeTunedFilter)) && (
+        {(totalTopicsCount > 0 || Boolean(profile?.interests?.trim()) || Boolean(profile?.work?.trim()) || Boolean(debouncedSearch) || Boolean(activeTunedFilter)) && (
           <div className="rounded-xl bg-white/95 dark:bg-[#161B22]/95 backdrop-blur-md border border-black/[0.07] dark:border-white/[0.08] shadow-xs px-2.5 sm:px-3 py-1.5 mb-2 sm:mb-2.5">
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1 min-w-0">
               {/* All Topics Combined Pill */}
               <button
                 type="button"
@@ -3373,6 +3801,21 @@ export default function TrendFeedPage() {
                   </div>
                 );
               })}
+              </div>
+
+              {/* Distinct Reset Feed Button pinned on right side of Topics Rail */}
+              <div className="flex items-center gap-2 flex-shrink-0 pl-1.5 border-l border-black/[0.07] dark:border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={handleResetFeed}
+                  disabled={loading || resettingFeed}
+                  className="h-7 px-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/35 border border-rose-200/80 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 hover:bg-rose-500 hover:text-white hover:border-rose-500 dark:hover:bg-rose-600 dark:hover:text-white text-[11px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-all disabled:opacity-50 cursor-pointer shadow-2xs"
+                  title="Clear all saved interest topics & reset feed"
+                >
+                  <Trash2 size={11} className={resettingFeed ? "animate-pulse" : ""} />
+                  <span>{resettingFeed ? "Resetting..." : "Reset Feed"}</span>
+                </button>
+              </div>
             </div>
           </div>
         )}

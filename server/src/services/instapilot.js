@@ -1576,23 +1576,29 @@ async function maybeCaptureLead(bot, conversationId, userId, text) {
     .upsert({ user_id: userId, bot_id: bot.id, conversation_id: conversationId, ...lead }, { onConflict: 'conversation_id' });
 }
 
-export async function listConversations(userId) {
-  const { data: connectedAccounts, error: accErr } = await supabase
+export async function listConversations(userId, options = {}) {
+  const db = options.supabase || supabase;
+  const { data: connectedAccounts, error: accountsError } = await db
     .from('instagram_accounts')
-    .select('id')
+    .select('id, is_connected, token_status')
     .eq('user_id', userId)
-    .eq('is_connected', true)
-    .neq('token_status', 'disconnected');
-  if (accErr) throw accErr;
+    .eq('is_connected', true);
+  if (accountsError) throw accountsError;
 
-  const connectedIds = (connectedAccounts || []).map((a) => a.id).filter(Boolean);
-  if (connectedIds.length === 0) return [];
+  const connectedAccountIds = (connectedAccounts || [])
+    .filter((acc) => acc && acc.is_connected !== false && acc.token_status !== 'disconnected')
+    .map((acc) => acc.id)
+    .filter(Boolean);
 
-  const { data, error } = await supabase
+  if (connectedAccountIds.length === 0) {
+    return [];
+  }
+
+  const { data, error } = await db
     .from('instagram_conversations')
     .select('*, instagram_bots(bot_name), instagram_messages(message_text,direction,created_at)')
     .eq('user_id', userId)
-    .in('instagram_account_id', connectedIds)
+    .in('instagram_account_id', connectedAccountIds)
     .order('last_message_at', { ascending: false })
     .limit(50);
   if (error) throw error;
@@ -1608,15 +1614,13 @@ export async function getConversation(userId, conversationId) {
     .maybeSingle();
   if (error) throw error;
   if (
-    conversation?.instagram_accounts &&
-    (!conversation.instagram_accounts.is_connected ||
-      conversation.instagram_accounts.token_status === 'disconnected')
+    !conversation ||
+    conversation.instagram_accounts?.is_connected === false ||
+    conversation.instagram_accounts?.token_status === 'disconnected'
   ) {
     return { conversation: null, messages: [] };
   }
-  if (conversation) {
-    conversation = await refreshConversationProfile(conversation);
-  }
+  conversation = await refreshConversationProfile(conversation);
   const { data: messages, error: messagesError } = await supabase
     .from('instagram_messages')
     .select('*')

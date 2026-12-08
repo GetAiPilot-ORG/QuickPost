@@ -32,7 +32,7 @@ async function invalidateInstaPilotCache(userId, conversationId = null) {
   try {
     const redis = getInboxRedis();
     if (!redis) return;
-    const keys = [`inbox:instapilot:convs:${userId}`];
+    const keys = [`inbox:instapilot:convs:${userId}`, `inbox:instapilot:convs:v2:${userId}`];
     if (conversationId) {
       keys.push(`inbox:instapilot:thread:${userId}:${conversationId}`);
     }
@@ -140,7 +140,7 @@ router.post('/bots/:id/test-reply', authenticateUser, asyncHandler(async (req, r
 }));
 
 router.get('/inbox/conversations', authenticateUser, asyncHandler(async (req, res) => {
-  const cacheKey = `inbox:instapilot:convs:${req.user.userId}`;
+  const cacheKey = `inbox:instapilot:convs:v2:${req.user.userId}`;
   const cached = await readInboxCache(cacheKey);
   if (cached) {
     res.setHeader('X-Inbox-Cache', 'HIT');
