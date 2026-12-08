@@ -433,9 +433,12 @@ export async function fetchYouTubeDirectShorts({ query = "", region = "IN", maxR
         s.thumbnailViewModel?.thumbnailViewModel?.image?.sources?.[0]?.url ||
         s.thumbnailViewModel?.image?.sources?.slice(-1)[0]?.url ||
         `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+      const channel =
+        s.accessibilityText?.match(/by\s+([^,]+)/i)?.[1]?.trim() ||
+        null;
       if (videoId && !seenIds.has(videoId)) {
         seenIds.add(videoId);
-        shorts.push({ videoId, title, viewsStr, thumb, numericViews: parseNumericViews(viewsStr) });
+        shorts.push({ videoId, title, channel, viewsStr, thumb, numericViews: parseNumericViews(viewsStr) });
       }
     }
     if (obj.reelItemRenderer) {
@@ -446,9 +449,12 @@ export async function fetchYouTubeDirectShorts({ query = "", region = "IN", maxR
       const thumb =
         r.thumbnail?.thumbnails?.slice(-1)[0]?.url ||
         `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+      const channel =
+        s.accessibilityText?.match(/by\s+([^,]+)/i)?.[1]?.trim() ||
+        null;
       if (videoId && !seenIds.has(videoId)) {
         seenIds.add(videoId);
-        shorts.push({ videoId, title, viewsStr, thumb, numericViews: parseNumericViews(viewsStr) });
+        shorts.push({ videoId, title, channel, viewsStr, thumb, numericViews: parseNumericViews(viewsStr) });
       }
     }
     if (Array.isArray(obj)) {

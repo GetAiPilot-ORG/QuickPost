@@ -1766,15 +1766,16 @@ function Dashboard() {
     const drafts = [];
 
     for (const item of baseFiltered) {
-      if (item.status === "draft") {
+      const st = (item.status || "").toLowerCase();
+      if (st === "draft") {
         drafts.push(item);
       } else if (
         selectedPlatform !== "all"
           ? isChannelSentForPost(item, selectedPlatform)
-          : item.status === "sent"
+          : (st === "sent" || st === "partially_sent")
       ) {
         sent.push(item);
-      } else {
+      } else if (st === "scheduled" || st === "queued" || st === "processing") {
         queue.push(item);
       }
     }
@@ -1783,7 +1784,7 @@ function Dashboard() {
       sent,
       queue,
       drafts,
-      history: baseFiltered,
+      history: baseFiltered.filter((item) => (item.status || "").toLowerCase() !== "draft"),
     };
   }, [baseFiltered, selectedPlatform]);
 
@@ -1794,21 +1795,25 @@ function Dashboard() {
       id: "sent",
       label: "Sent",
       count: tabBuckets.sent.length,
+      showBadge: true,
     },
     {
       id: "queue",
       label: "Queue",
       count: tabBuckets.queue.length,
+      showBadge: true,
     },
     {
       id: "drafts",
       label: "Drafts",
       count: tabBuckets.drafts.length,
+      showBadge: true,
     },
     {
       id: "history",
       label: "History",
       count: tabBuckets.history.length,
+      showBadge: tabBuckets.history.length > 0,
     },
   ];
 
@@ -2535,7 +2540,7 @@ function Dashboard() {
               }}
             >
               {tab.label}
-              {tab.count > 0 && (
+              {(tab.showBadge || tab.count > 0) && (
                 <span
                   style={{
                     padding: "1px 6px",
@@ -2557,6 +2562,7 @@ function Dashboard() {
       {/* ── Toolbar ── */}
       {(activeTab === "sent" ||
         activeTab === "queue" ||
+        activeTab === "drafts" ||
         activeTab === "history") &&
         !loading &&
         (tabBuckets[activeTab]?.length > 0 || Boolean(searchTerm.trim())) && (
@@ -2665,6 +2671,7 @@ function Dashboard() {
           </Masonry>
         ) : (activeTab === "sent" ||
           activeTab === "queue" ||
+          activeTab === "drafts" ||
           activeTab === "history") &&
           filtered.length > 0 ? (
           <>
