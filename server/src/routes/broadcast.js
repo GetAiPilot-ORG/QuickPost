@@ -1099,14 +1099,19 @@ async function processBroadcastJob({
     setAggregateResult(results, provider);
   }
 
+  const userSelectedSuccessCount = platformResults.filter((pr) => {
+    if (pr.status !== "fulfilled") return false;
+    const { platform, result } = pr.value;
+    if (platform === 'socialpilot' && !channels.includes('socialpilot')) return false;
+    return result && result.success === true;
+  }).length;
   const hasPlatformFailures = failedPlatforms.length > 0;
 
   // ── Phase 4: Save to DB (85 → 95%) ────────────────────────────────────
   updateJob(jobId, { progress: 87, step: "Saving broadcast record…" });
   try {
-    const immediateSuccessCount = platformPromises.length - failedPlatforms.length;
     const immediateBroadcastStatus = hasPlatformFailures
-      ? (immediateSuccessCount > 0 ? 'partially_sent' : 'failed')
+      ? (userSelectedSuccessCount > 0 ? 'partially_sent' : 'failed')
       : 'sent';
     const savedBroadcast = await saveBroadcast(userId, caption, filenames, results, mediaType, {
       ...platData,
@@ -1158,7 +1163,7 @@ async function processBroadcastJob({
   updateJob(jobId, { progress: 95, step: "Cleaning up…" });
   setTimeout(() => cleanupFiles(filePaths, thumbnailFile, instagramCoverFile), 10000);
 
-  const successCount = platformPromises.length - failedPlatforms.length;
+  const successCount = userSelectedSuccessCount;
   const anyFailed = hasPlatformFailures;
   const failedStr = failedPlatforms.map(f => {
     let pName = f.platform.split(':')[0];

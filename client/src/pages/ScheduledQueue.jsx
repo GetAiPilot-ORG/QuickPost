@@ -94,6 +94,12 @@ const STATUS_CONFIG = {
     icon: CheckCircle2,
     pulse: false,
   },
+  partially_sent: {
+    label: "Partially Published",
+    color: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    icon: CheckCircle2,
+    pulse: false,
+  },
 };
 
 function StatusBadge({ status, lastError, platformData }) {
@@ -600,7 +606,7 @@ export default function ScheduledQueue() {
             {
               id: "sent",
               label: "Published",
-              count: posts.filter((p) => p.status === "sent").length,
+              count: posts.filter((p) => p.status === "sent" || p.status === "partially_sent").length,
             },
             {
               id: "failed",
