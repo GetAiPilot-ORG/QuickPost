@@ -136,7 +136,6 @@ export async function getPinterestRssFeed({ handle = "pinterest", board = null, 
       const pinIdMatch = (item.link || item.guid || "").match(/pin\/(\d+)/);
       const pinId = pinIdMatch ? pinIdMatch[1] : item.guid || item.link;
       const cleanTitle = title || (text.length > 70 ? `${text.slice(0, 70)}...` : text || "Pinterest Inspiration");
-      const saves = Math.floor(Math.random() * 600) + 120;
 
       return {
         id: `pin_${pinId || Math.random().toString(36).slice(2)}`,
@@ -151,11 +150,8 @@ export async function getPinterestRssFeed({ handle = "pinterest", board = null, 
         creator_url: `https://www.pinterest.com/${handle}`,
         creator_avatar_url: "https://assets.pinterest.com/favicon.png",
         content_type: "visual",
-        engagement_score: saves * 10 + 1200,
-        metrics: {
-          saves,
-          likes: saves,
-        },
+        engagement_score: 1200,
+        metrics: {},
         niche_tags: ["pinterest", handle, board].filter(Boolean),
         published_at: item.pubDate ? new Date(item.pubDate).toISOString() : new Date().toISOString(),
         ingested_at: new Date().toISOString(),
@@ -216,7 +212,7 @@ export async function searchPinterestPins({ query, token = null, limit = 30, pag
           const highRes =
             imgObj["736x"]?.url || imgObj["1200x"]?.url || imgObj["600x"]?.url || imgObj["originals"]?.url;
           const thumb = imgObj["474x"]?.url || imgObj["236x"]?.url || highRes;
-          const saves = item.save_count || Math.floor(Math.random() * 500) + 80;
+          const saves = typeof item.save_count === "number" ? item.save_count : null;
           const title = item.title || item.description || cleanQ;
 
           return {
@@ -232,10 +228,9 @@ export async function searchPinterestPins({ query, token = null, limit = 30, pag
             creator_url: `https://www.pinterest.com/${item.board_owner?.username || "pinterest"}`,
             creator_avatar_url: "https://assets.pinterest.com/favicon.png",
             content_type: "visual",
-            engagement_score: saves * 10 + 1500,
+            engagement_score: (saves || 0) * 10 + 1500,
             metrics: {
-              saves,
-              likes: saves,
+              ...(saves !== null ? { saves } : {}),
             },
             niche_tags: ["pinterest", "search"],
             published_at: item.created_at || new Date().toISOString(),
@@ -395,9 +390,9 @@ export async function searchPinterestPins({ query, token = null, limit = 30, pag
         const saves =
           reactionCount > 0
             ? reactionCount
-            : r.repin_count ||
-              r.aggregated_pin_data?.aggregated_stats?.saves ||
-              Math.floor(Math.random() * 450) + 120;
+            : r.repin_count ??
+              r.aggregated_pin_data?.aggregated_stats?.saves ??
+              null;
 
         const origW = r.images?.orig?.width;
         const origH = r.images?.orig?.height;
@@ -418,10 +413,9 @@ export async function searchPinterestPins({ query, token = null, limit = 30, pag
           content_type: "visual",
           color: r.dominant_color || "#e2e8f0",
           aspect_ratio: aspectRatio,
-          engagement_score: saves * 10 + 1500,
+          engagement_score: (saves || 0) * 10 + 1500,
           metrics: {
-            saves,
-            likes: saves,
+            ...(saves !== null ? { saves } : {}),
             board: r.board?.name || "Pinterest Inspiration",
           },
           niche_tags: ["pinterest", ...(cleanQ ? cleanQ.toLowerCase().split(/\s+/) : []), r.board?.name].filter(
@@ -482,7 +476,7 @@ export async function searchPinterestPins({ query, token = null, limit = 30, pag
 
             const pTitle = r.title || r.grid_title || r.rich_summary?.display_name || `${shortQ} Inspiration`;
             const pDesc = r.description || pTitle;
-            const saves = r.repin_count || Math.floor(Math.random() * 450) + 120;
+            const saves = typeof r.repin_count === "number" ? r.repin_count : null;
 
             pins.push({
               id: `pin_${pinId}`,
@@ -498,8 +492,8 @@ export async function searchPinterestPins({ query, token = null, limit = 30, pag
               creator_avatar_url: r.pinner?.image_medium_url || "https://assets.pinterest.com/favicon.png",
               content_type: "visual",
               color: r.dominant_color || "#e2e8f0",
-              engagement_score: saves * 10 + 1500,
-              metrics: { saves, likes: saves, board: r.board?.name || "Pinterest" },
+              engagement_score: (saves || 0) * 10 + 1500,
+              metrics: { ...(saves !== null ? { saves } : {}), board: r.board?.name || "Pinterest" },
               niche_tags: ["pinterest", ...shortQ.toLowerCase().split(/\s+/), r.board?.name].filter(Boolean),
               published_at: r.created_at || new Date().toISOString(),
               ingested_at: new Date().toISOString(),
