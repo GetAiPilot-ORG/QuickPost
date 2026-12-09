@@ -303,6 +303,7 @@ Deno.serve(async (request: Request) => {
       account_type: igUser.account_type === 'CREATOR' ? 'CREATOR' : 'BUSINESS',
       followers_count: igUser.followers_count ?? 0,
       media_count: igUser.media_count ?? 0,
+      token_status: 'active',
       is_connected: true,
       webhook_status: inboxWebhookActive ? 'active' : 'configure_in_meta',
       updated_at: new Date().toISOString(),

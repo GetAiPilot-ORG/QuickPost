@@ -2570,6 +2570,7 @@ function ComposerModal({
                       }
                       commentReplyEnabled={autoDMConfig.commentReplyEnabled}
                       requireFollow={autoDMConfig.requireFollow}
+                      followGateMode={autoDMConfig.followGateMode || "comment_reply"}
                       fallbackCommentReply={autoDMConfig.fallbackCommentReply}
                       activeTab={autoDMPreviewTab}
                       onTabChange={setAutoDMPreviewTab}

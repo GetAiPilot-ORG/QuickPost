@@ -1,3 +1,22 @@
+## 2026-12-09 — Send AutoDM public comment reply faster & hold DM until comment settles
+- Parallel Pre-Checks & Comment-First Gate (`automationEngine.ts`): `mediaAutomations` + `automations` aur `checkRateLimit` + `claimCommentDelivery` + `enrichSenderProfileFromContact` + `resolveDeliveryPlan` + `knownContact` ko parallel `Promise.all` me batch kiya, `expireFinishedAutomations` ko non-blocking kiya, aur `fetchInstagramScopedUserProfile` ko comment reply ke path se defer kiya (jab comment ko uski zarurat na ho) taaki public comment reply minimum latency me dispatch ho; `sendInstagramCommentReply` succeed hone ke baad `1.5s` settle gap (auto-like + late profile fetch ke saath parallel) ke baad hi `performReply` (DM) fire hota hai taaki Instagram par pehle comment aaye aur fir DM.
+
+## 2026-12-09 — Render Follow Gate "I've Followed" as Generic Template card (matching Opening DM)
+- Generic Template Follow Gate (`automationEngine.ts`, `MobilePreview.jsx`): `follow_gate_mode === 'dm'` me Opening DM button tap (`continuationSession`) par `"I've Followed"` ab bottom quick-reply pill ki jagah Meta Generic Template card (`sendInstagramGenericTemplate`, postback payload) me bheja jata hai with `sendInstagramTextPayload` fallback; `MobilePreview.jsx` bhi `"I've Followed"` ko bubble card ke andar white template button ke roop me render karta hai.
+
+## 2026-12-09 — Trigger DM Follow Gate after Opening DM button tap (`Send me the link`)
+- Two-Step DM Follow Gate (`automationEngine.ts`, `MobilePreview.jsx`): `follow_gate_mode === 'dm'` aur Opening DM button enabled hone par comment par pehle Opening DM (`Send me the link`) bhejta hai; button tap (`continuationSession`) par follow check karta hai aur non-followers ko follow prompt DM bhejta hai (session pending rehta hai taaki follow karke tap karte hi link deliver ho jaye).
+
+## 2026-12-09 — Fixed `account_not_connected` on reconnected Instagram accounts & automation match priority
+- Stale `token_status` Fix (`autodm.js`, `oauth-callback`, `automationEngine.ts`): Re-connecting/importing Instagram accounts pehle `is_connected: true` ke saath stale `token_status: 'disconnected'` chhod dete the jisse `webhook` `account_not_connected` dekar block ho raha tha; ab `importInstagramAccountToAutoDM` aur `oauth-callback` dono `token_status: 'active'` set karte hain aur `isAccountTokenUsable` `token_expires_at` + `is_connected` par depend karta hai (jabki `allMatched` sort `token_status === 'active'`, exact `media_id`, aur specific keyword ko priority deta hai).
+
+## 2026-12-08 — Fixed AutoDM webhook follow-gate & stale disconnected account hijack (`automationEngine.ts`)
+- Duplicate Const & Disconnected Account Fix: `automationEngine.ts` me duplicate `const followGateMode`/`rawFallbackText` compile error hataya aur `isAccountTokenUsable` me `token_status === 'disconnected' | 'expired'` reject kiya taaki kisi purane disconnected duplicate `instagram_accounts` row ki purani wildcard automation active account ke comments hijack na kare; updated `webhook` Edge Function deploy kiya.
+
+## 2026-12-08 — Added AutoDM Follow Gate Delivery Mode selector (Comment Reply vs Direct Message)
+- UI & Live Preview (`AutomationEditorPage`, `AutoDMComposerPanel`, `MobilePreview`): `Require a follow` enable hone par user ab choose kar sakta hai ki non-followers ko follow prompt message **Comment Reply** (`comment_reply`) me bhejna hai ya **Direct Message (DM)** (`dm`) me; live phone preview bhi dono modes (`Comments` aur `DM` tabs par) accurately render karta hai.
+- Backend & Edge Engine (`autodm.js`, `automationEngine.ts`): `response_flow.follow_gate_mode` persist hota hai bina DB schema break kiye, aur follow gate trigger hone par `dm` mode me `sendInstagramPrivateReplyPayload` se private DM bhejta hai (`{{first_name}}`/`@{{username}}` personalization aur token-expiry retry ke saath) aur `comment_reply` mode me `sendInstagramCommentReply` se public comment reply.
+
 ## 2026-12-03 — Fixed ES256 Supabase JWT `invalid algorithm` error in `authenticateUser`
 - Asymmetric JWKS Support: Supabase Auth ab `ES256` (EC P-256) JWTs issue karta hai; `verifyTokenLocally` pehle sirf symmetric `HS256` secrets try karta tha jisse fallback par `invalid algorithm` spam hota tha. Ab `.well-known/jwks.json` cache karke `ES256`/`RS256`/`PS256`/`EdDSA` + `HS256` sabhi verify hote hain, saath hi 60s token cache aur `ipv4first` DNS order add kiya.
 
@@ -120,17 +139,4 @@
 ## 2026-11-21 — Onboarding modal re-trigger jab tak DB me interests khali hain
 - Skip ya Close karne par onboarding ko permanently suppress hone se roka: `localStorage` aur DB dono me `onboarded: true` tabhi set hoga jab user ke paas actual saved topics/interests honge.
 - Page refresh par DB interests check kiye: agar `selectedTopicIds` aur `interests` khali hain, onboarding modal dobara show hoga jab tak user topics save na kare.
-
-## 2026-11-20 — First-time per-user interest onboarding, isolated DB persistence & dynamic search topics
-- Fixed first-time visit onboarding modal: removed global browser-wide localStorage blocker (`GLOBAL_ONBOARDED_KEY`) and hardcoded default topic IDs, strictly scoping onboarding state and storage keys to each authenticated `userKey`.
-- Guaranteed per-user persistence: saved preferences, niche topics, and custom interests directly into Supabase Auth `user_metadata.trend_preferences` for each specific user UUID, completely isolating User A and User B.
-- Dynamic searched topics rail: added a dedicated curated & searched topics rail below the command bar displaying all selected interest topics plus auto-accumulated searched topics with 1-click filtering and removal.
-
-## 2026-11-20 — Integrated YouTube Shorts into Trend Feed & Detail modal
-- Added dedicated `fetchYouTubeShorts` using SerpApi YouTube engine (`search_query: "trending #shorts viral"`, `gl: region`) with fallback to YouTube Data API videos, extracting vertical thumbnails (`frame0.jpg`), views, and short IDs.
-- Added "YouTube Shorts" format tab (`/icons/youtube-color-icon.svg`), `type=shorts` filtering in `trendFeed.js`, and distinct red `YouTube Short` badge on feed cards.
-- Integrated vertical 9:16 Shorts player in `TrendDetailsBottomSheet` with direct "Watch on YouTube Shorts ↗" button and one-click Composer "Use Idea" integration.
-
-
-
 
