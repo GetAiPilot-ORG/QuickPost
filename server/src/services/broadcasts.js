@@ -165,7 +165,7 @@ export async function updateBroadcastResults(
   try {
     const updateData = {
       status: status,
-      posted_at: status === "sent" ? new Date().toISOString() : null,
+      posted_at: (status === "sent" || status === "partially_sent") ? new Date().toISOString() : null,
       processing_started_at: null,
     };
 

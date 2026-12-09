@@ -1166,8 +1166,10 @@ async function processBroadcastJob({
     return `${pName}: ${f.error}`;
   }).join(" | ");
 
-  const finalStatus = anyFailed ? "failed" : "completed";
-  const finalStep = anyFailed ? "Some platforms failed." : "Broadcast complete!";
+  const finalStatus = anyFailed && successCount === 0 ? "failed" : "completed";
+  const finalStep = anyFailed
+    ? (successCount > 0 ? "Published with partial platform failures." : "Some platforms failed.")
+    : "Broadcast complete!";
   const finalError = anyFailed
     ? (successCount > 0
         ? `${successCount}/${platformPromises.length} posted. Failed — ${failedStr}`
