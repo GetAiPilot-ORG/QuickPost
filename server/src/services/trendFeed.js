@@ -236,6 +236,71 @@ function safeDecryptTrendIgToken(encToken) {
   return decrypted;
 }
 
+async function pruneDeletedBroadcastCommunityPosts(userId, rows = [], { supabase } = {}) {
+  if (!userId || !supabase || !Array.isArray(rows) || rows.length === 0) return rows;
+
+  const authorTag = `author:${userId}`;
+  const ownedSpRows = rows.filter((r) => {
+    if (r?.source_platform !== "socialpilot") return false;
+    const tags = Array.isArray(r.niche_tags) ? r.niche_tags : [];
+    return tags.includes(authorTag) || String(r.author_id || "") === String(userId);
+  });
+  if (ownedSpRows.length === 0) return rows;
+
+  try {
+    const { data: broadcasts, error } = await supabase
+      .from("broadcasts")
+      .select("id, platform_data, media_url, media_urls")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(300);
+    if (error || !Array.isArray(broadcasts)) return rows;
+
+    const activeIds = new Set();
+    const activePubKeys = new Set();
+    const activeMediaUrls = new Set();
+    for (const b of broadcasts) {
+      if (!b) continue;
+      if (b.id) activePubKeys.add(String(b.id));
+      const spId = b.platform_data?.results?.socialpilot?.postId || b.platform_data?.socialpilot?.postId;
+      if (spId) activeIds.add(String(spId));
+      const jobKey = b.platform_data?.sourceJobId || b.platform_data?.source_job_id;
+      if (jobKey) activePubKeys.add(String(jobKey));
+      if (b.media_url) activeMediaUrls.add(String(b.media_url));
+      if (Array.isArray(b.media_urls)) {
+        for (const u of b.media_urls) {
+          if (u) activeMediaUrls.add(String(u));
+        }
+      }
+    }
+
+    const orphanedIds = new Set();
+    for (const row of ownedSpRows) {
+      const rowMedia = Array.isArray(row.media_urls) ? row.media_urls.map(String) : [];
+      const hasMatch =
+        activeIds.has(String(row.id)) ||
+        (row.publication_key && activePubKeys.has(String(row.publication_key))) ||
+        (rowMedia.length > 0 && rowMedia.some((u) => activeMediaUrls.has(u)));
+      if (!hasMatch) {
+        orphanedIds.add(String(row.id));
+      }
+    }
+
+    if (orphanedIds.size > 0) {
+      await supabase
+        .from("posts")
+        .delete()
+        .eq("source_platform", "socialpilot")
+        .in("id", Array.from(orphanedIds));
+      return rows.filter((r) => !orphanedIds.has(String(r.id)));
+    }
+    return rows;
+  } catch (err) {
+    console.warn("[TREND-FEED] Broadcast prune notice:", err?.message);
+    return rows;
+  }
+}
+
 async function pruneDeletedInstagramCommunityPosts(userId, rows = [], { supabase, refresh = false, cache = null } = {}) {
   if (!userId || !supabase || !Array.isArray(rows) || rows.length === 0) return rows;
 
@@ -1030,14 +1095,14 @@ export async function getTrendFeedPage(params = {}, options = {}) {
       // Explicitly query all recent SocialPilot community posts so they never get crowded out
       const { data: spRows } = await supabase
         .from("posts")
-        .select("id,source_platform,source_url,embed_html,thumbnail_url,caption,engagement_score,niche_tags,published_at,ingested_at,creator,creator_avatar_url,author_id,media_urls,media_type")
+        .select("id,source_platform,source_url,publication_key,embed_html,thumbnail_url,caption,engagement_score,niche_tags,published_at,ingested_at,creator,creator_avatar_url,author_id,media_urls,media_type")
         .eq("source_platform", "socialpilot")
         .order("published_at", { ascending: false })
         .limit(50);
 
       let query = supabase
         .from("posts")
-        .select("id,source_platform,source_url,embed_html,thumbnail_url,caption,engagement_score,niche_tags,published_at,ingested_at,creator,creator_avatar_url,author_id,media_urls,media_type")
+        .select("id,source_platform,source_url,publication_key,embed_html,thumbnail_url,caption,engagement_score,niche_tags,published_at,ingested_at,creator,creator_avatar_url,author_id,media_urls,media_type")
         .order("ingested_at", { ascending: false });
 
       if (type === "social") {
@@ -1050,6 +1115,9 @@ export async function getTrendFeedPage(params = {}, options = {}) {
 
       const { data, error } = await query.limit(CANDIDATE_LIMIT);
       let cleanedSpRows = spRows || [];
+      if (userId) {
+        cleanedSpRows = await pruneDeletedBroadcastCommunityPosts(userId, cleanedSpRows, { supabase });
+      }
       if (userId && options.skipExternal !== true) {
         cleanedSpRows = await pruneDeletedInstagramCommunityPosts(userId, cleanedSpRows, {
           supabase,
