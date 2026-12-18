@@ -11,6 +11,8 @@ import {
   postImageToInstagram,
   postCarouselToInstagram,
   postStoryToInstagram,
+  validateInstagramOptions,
+  getCachedInstagramPublishingLimit,
 } from "../services/instagram.js";
 import { postToYouTube, setVideoThumbnail } from "../services/youtube.js";
 import { postToPinterest } from "../services/pinterest.js";
@@ -47,6 +49,102 @@ import { resolvePublishPostType } from "../utils/postType.js";
 import { resolveSocialPublishChannels, setAggregateResult } from "../utils/socialChannels.js";
 
 const router = express.Router();
+
+/**
+ * GET /api/instagram/publishing-limit
+ * Returns 24-hour Meta content publishing quota for connected Instagram accounts.
+ */
+router.get("/instagram/publishing-limit", authenticateUser, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const requestedAccountId = req.query.accountId ? String(req.query.accountId) : null;
+    const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
+    const tokens = await getTokensForUser(userId);
+
+    const accounts = [];
+    const seenBusinessIds = new Set();
+
+    if (Array.isArray(tokens?.instagramAccounts)) {
+      for (const igAccount of tokens.instagramAccounts) {
+        if (
+          requestedAccountId &&
+          String(igAccount.id) !== requestedAccountId &&
+          String(igAccount.instagram_business_account_id) !== requestedAccountId
+        ) {
+          continue;
+        }
+        if (!igAccount.access_token_encrypted || !igAccount.instagram_business_account_id) continue;
+        if (seenBusinessIds.has(String(igAccount.instagram_business_account_id))) continue;
+        try {
+          const decrypted = decryptToken(igAccount.access_token_encrypted);
+          const accessToken = decrypted.pageAccessToken || decrypted.userAccessToken;
+          if (!accessToken) continue;
+          seenBusinessIds.add(String(igAccount.instagram_business_account_id));
+          accounts.push({
+            id: igAccount.id,
+            username: igAccount.instagram_username || null,
+            tokens: {
+              accessToken,
+              businessId: igAccount.instagram_business_account_id,
+              pageId: igAccount.page_id,
+              tokenExpiry: igAccount.token_expires_at,
+              username: igAccount.instagram_username,
+            },
+          });
+        } catch (err) {
+          console.warn(`Failed to decrypt token for IG quota check (${igAccount.id}):`, err.message);
+        }
+      }
+    }
+
+    if (
+      tokens?.instagram?.accessToken &&
+      tokens?.instagram?.businessId &&
+      !seenBusinessIds.has(String(tokens.instagram.businessId)) &&
+      (!requestedAccountId || String(tokens.instagram.businessId) === requestedAccountId)
+    ) {
+      accounts.push({
+        id: tokens.instagram.businessId,
+        username: tokens.instagram.username || null,
+        tokens: tokens.instagram,
+      });
+    }
+
+    const limits = await Promise.all(
+      accounts.map(async (account) => {
+        try {
+          const freshTokens = await getValidInstagramTokensForPosting(userId, account.tokens);
+          const quota = await getCachedInstagramPublishingLimit(freshTokens, { forceRefresh });
+          return {
+            accountId: account.id,
+            businessId: freshTokens.businessId,
+            username: account.username || freshTokens.username || null,
+            ...quota,
+            error: null,
+          };
+        } catch (err) {
+          return {
+            accountId: account.id,
+            businessId: account.tokens.businessId,
+            username: account.username || null,
+            quotaUsage: null,
+            quotaTotal: null,
+            remaining: null,
+            error: err.response?.data?.error?.message || err.message,
+          };
+        }
+      })
+    );
+
+    return res.json({ success: true, limits });
+  } catch (error) {
+    console.error("Failed to fetch Instagram publishing limit:", error.message);
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to fetch Instagram publishing limit",
+    });
+  }
+});
 
 /**
  * POST /api/broadcast
@@ -170,6 +268,28 @@ router.post(
 
       const filePaths = uploadedFiles.map((f) => f.path);
       const filenames = uploadedFiles.map((f) => f.filename);
+
+      if (hasInstagramChannel) {
+        const igValidation = validateInstagramOptions(platData.instagram || {}, {
+          postType: selectedPostType,
+          isCarousel: uploadedFiles.length > 1,
+          mediaCount: uploadedFiles.length,
+        });
+        if (!igValidation.valid) {
+          cleanupFiles(filePaths, thumbnailFile, instagramCoverFile);
+          return res.status(400).json({
+            success: false,
+            error: igValidation.errors[0],
+            errors: igValidation.errors,
+            code: "INVALID_INSTAGRAM_OPTIONS",
+          });
+        }
+        platData.instagram = {
+          ...(platData.instagram || {}),
+          ...igValidation.normalized,
+          type: selectedPostType,
+        };
+      }
 
       if (isScheduled) {
         try {
@@ -736,12 +856,19 @@ async function processBroadcastJob({
               const instagramTokens = await getValidInstagramTokensForPosting(userId, currentTokens);
               // We don't overwrite tokens.instagram here because there might be multiple
               const resolvedCaption = resolveMentions(caption, 'instagram', instagramTokens);
+              const igOptions = {
+                ...(platData?.instagram || {}),
+                ...(platData?.instagram?.firstComment
+                  ? { firstComment: resolveMentions(platData.instagram.firstComment, 'instagram', instagramTokens) }
+                  : {}),
+              };
+              const igTokensWithOptions = { ...instagramTokens, instagramOptions: igOptions };
               let result;
               if (postType === "story") {
                 const storyUrl = isVideo
                   ? mediaUrls[uploadedFiles.findIndex((f) => f.mimetype?.startsWith("video/"))] || primaryMediaUrl
                   : primaryMediaUrl;
-                result = await postStoryToInstagram(storyUrl, resolvedCaption, instagramTokens, mediaType, isVideo ? (pct) => {
+                result = await postStoryToInstagram(storyUrl, resolvedCaption, igTokensWithOptions, mediaType, isVideo ? (pct) => {
                   const base = 30 + Math.floor((completedChannels / selectedChannelCount) * 55);
                   const slice = Math.floor((1 / selectedChannelCount) * 55);
                   const currentPct = base + Math.floor((pct / 100) * slice);
@@ -751,10 +878,10 @@ async function processBroadcastJob({
                   });
                 } : null, platData.instagramAspectRatio);
               } else if (mediaUrls.length > 1) {
-                result = await postCarouselToInstagram(mediaUrls, resolvedCaption, instagramTokens, platData.instagramAspectRatio);
+                result = await postCarouselToInstagram(mediaUrls, resolvedCaption, igTokensWithOptions, platData.instagramAspectRatio);
               } else if (isVideo) {
                 const igCover = platData?.instagram?.coverUrl || platData?.instagramCoverUrl || (postType === "reel" ? finalThumbnailUrl : autoCoverImageUrl);
-                const igTokens = { ...instagramTokens, coverUrl: igCover };
+                const igTokens = { ...igTokensWithOptions, coverUrl: igCover };
                 result = await postToInstagram(primaryMediaUrl, resolvedCaption, igTokens, (pct) => {
                   const base = 30 + Math.floor((completedChannels / selectedChannelCount) * 55);
                   const slice = Math.floor((1 / selectedChannelCount) * 55);
@@ -763,9 +890,9 @@ async function processBroadcastJob({
                     progress: Math.min(currentPct, 85),
                     step: "Processing video on Instagram…",
                   });
-                }, platData.instagramAspectRatio);
+                }, platData.instagramAspectRatio, igOptions);
               } else {
-                result = await postImageToInstagram(primaryMediaUrl, resolvedCaption, instagramTokens, platData.instagramAspectRatio);
+                result = await postImageToInstagram(primaryMediaUrl, resolvedCaption, igTokensWithOptions, platData.instagramAspectRatio, igOptions);
               }
               return onChannelComplete(platformKey, result);
             } catch (error) {
@@ -1171,10 +1298,37 @@ async function processBroadcastJob({
     return `${pName}: ${f.error}`;
   }).join(" | ");
 
+  const publishWarnings = [];
+  const seenWarnings = new Set();
+  const collectWarnings = (entry) => {
+    if (!entry || typeof entry !== "object") return;
+    if (Array.isArray(entry.warnings)) {
+      for (const w of entry.warnings) {
+        const msg = String(w || "").trim();
+        if (msg && !seenWarnings.has(msg)) {
+          seenWarnings.add(msg);
+          publishWarnings.push(msg);
+        }
+      }
+    } else if (entry.firstComment && entry.firstComment.success === false && entry.firstComment.error) {
+      const msg = `First comment could not be posted (${entry.firstComment.error}).`;
+      if (!seenWarnings.has(msg)) {
+        seenWarnings.add(msg);
+        publishWarnings.push(msg);
+      }
+    }
+  };
+  for (const val of Object.values(results || {})) {
+    if (Array.isArray(val)) val.forEach(collectWarnings);
+    else collectWarnings(val);
+  }
+
   const finalStatus = anyFailed && successCount === 0 ? "failed" : "completed";
   const finalStep = anyFailed
     ? (successCount > 0 ? "Published with partial platform failures." : "Some platforms failed.")
-    : "Broadcast complete!";
+    : publishWarnings.length > 0
+      ? "Published with notice."
+      : "Broadcast complete!";
   const finalError = anyFailed
     ? (successCount > 0
         ? `${successCount}/${platformPromises.length} posted. Failed — ${failedStr}`
@@ -1189,6 +1343,7 @@ async function processBroadcastJob({
     meta: {
       ...(getJob(jobId)?.meta || {}),
       failedPlatforms,
+      warnings: publishWarnings,
       requiresReconnect: failedPlatforms.some((failure) => failure.requiresReconnect),
       retryDisabled: failedPlatforms.some((failure) => failure.requiresReconnect),
     },
