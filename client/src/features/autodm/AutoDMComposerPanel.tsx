@@ -5,6 +5,7 @@ import {
   Zap,
   Workflow,
   MessageSquare,
+  Send,
   Heart,
   Plus,
   CheckCircle2,
@@ -50,6 +51,7 @@ export const defaultComposerAutoDMConfig = {
   ],
   autoLikeComment: true,
   requireFollow: false,
+  followGateMode: "comment_reply",
   fallbackCommentReply: "Please follow our account to receive the link!",
   responseFlow: {
     opening_message_enabled: true,
@@ -509,7 +511,7 @@ export function AutoDMComposerPanel({ config, onChange, postType, onSectionFocus
                         <span className="text-xs font-semibold text-[var(--ink)]">
                           Only send DM if they follow
                         </span>
-                        <InfoTooltip text="Requires users to follow your account before sending them the DM link. If they don't follow, your fallback comment reply is posted instead." />
+                        <InfoTooltip text="Requires users to follow your account before sending them the DM link. Choose whether non-followers get the follow prompt in DM or as a comment reply." />
                       </div>
                       <Switch
                         checked={config.requireFollow}
@@ -523,46 +525,105 @@ export function AutoDMComposerPanel({ config, onChange, postType, onSectionFocus
                       <motion.div
                         initial={{ opacity: 0, height: 0 }}
                         animate={{ opacity: 1, height: "auto" }}
-                        className="pt-3 border-t border-black/5 mt-3 space-y-2"
+                        className="pt-3 border-t border-black/5 mt-3 space-y-3"
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center">
-                            <Label className="text-xs text-[var(--slate)]">
-                              Fallback Comment Reply
-                            </Label>
-                            <InfoTooltip text="Public reply posted when the commenter does not follow your account." />
-                          </div>
-                          <div className="flex items-center gap-1.5">
+                        <div className="space-y-1.5">
+                          <Label className="text-xs text-[var(--slate)] block">
+                            Send follow prompt in
+                          </Label>
+                          <div className="grid grid-cols-2 gap-2">
                             <button
                               type="button"
-                              onClick={() =>
-                                insertVariable("first_name", "fallback")
-                              }
-                              className="px-2 py-0.5 rounded-md border border-black/10 bg-gray-50/80 hover:bg-orange-50 hover:border-orange-200 hover:text-[var(--arc,#ea580c)] transition-colors font-mono text-[10px] text-gray-700 font-medium"
+                              onClick={() => {
+                                update({ followGateMode: "comment_reply" });
+                                onSectionFocus?.("Comments");
+                              }}
+                              className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-all cursor-pointer ${
+                                (config.followGateMode || "comment_reply") === "comment_reply"
+                                  ? "border-[var(--arc,#ea580c)] bg-orange-50/70 text-[var(--arc,#ea580c)]"
+                                  : "border-black/10 bg-white text-gray-700 hover:bg-gray-50"
+                              }`}
                             >
-                              + &#123;&#123;first_name&#125;&#125;
+                              <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-semibold leading-tight">Comment Reply</p>
+                                <p className="text-[10px] opacity-75 truncate">Public reply</p>
+                              </div>
                             </button>
+
                             <button
                               type="button"
-                              onClick={() =>
-                                insertVariable("username", "fallback")
-                              }
-                              className="px-2 py-0.5 rounded-md border border-black/10 bg-gray-50/80 hover:bg-orange-50 hover:border-orange-200 hover:text-[var(--arc,#ea580c)] transition-colors font-mono text-[10px] text-gray-700 font-medium"
+                              onClick={() => {
+                                update({ followGateMode: "dm" });
+                                onSectionFocus?.("DM");
+                              }}
+                              className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-all cursor-pointer ${
+                                config.followGateMode === "dm"
+                                  ? "border-[var(--arc,#ea580c)] bg-orange-50/70 text-[var(--arc,#ea580c)]"
+                                  : "border-black/10 bg-white text-gray-700 hover:bg-gray-50"
+                              }`}
                             >
-                              + @&#123;&#123;username&#125;&#125;
+                              <Send className="h-3.5 w-3.5 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-semibold leading-tight">Direct Message</p>
+                                <p className="text-[10px] opacity-75 truncate">After Opening DM tap</p>
+                              </div>
                             </button>
                           </div>
                         </div>
-                        <Textarea
-                          className="min-h-[50px] resize-none border border-black/10 bg-white focus-visible:ring-1 focus-visible:ring-[var(--arc,#ea580c)] p-2 text-xs rounded-lg"
-                          value={config.fallbackCommentReply}
-                          onChange={(event) =>
-                            update({
-                              fallbackCommentReply: event.target.value,
-                            })
-                          }
-                          placeholder="Please follow our account first so we can send you the link!"
-                        />
+
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center">
+                              <Label className="text-xs text-[var(--slate)]">
+                                {config.followGateMode === "dm"
+                                  ? "Follow Prompt DM Message"
+                                  : "Fallback Comment Reply"}
+                              </Label>
+                              <InfoTooltip
+                                text={
+                                  config.followGateMode === "dm"
+                                    ? "Sent in DM after they tap the Opening DM button if they do not follow your account."
+                                    : "Public reply posted when the commenter does not follow your account."
+                                }
+                              />
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  insertVariable("first_name", "fallback")
+                                }
+                                className="px-2 py-0.5 rounded-md border border-black/10 bg-gray-50/80 hover:bg-orange-50 hover:border-orange-200 hover:text-[var(--arc,#ea580c)] transition-colors font-mono text-[10px] text-gray-700 font-medium"
+                              >
+                                + &#123;&#123;first_name&#125;&#125;
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  insertVariable("username", "fallback")
+                                }
+                                className="px-2 py-0.5 rounded-md border border-black/10 bg-gray-50/80 hover:bg-orange-50 hover:border-orange-200 hover:text-[var(--arc,#ea580c)] transition-colors font-mono text-[10px] text-gray-700 font-medium"
+                              >
+                                + @&#123;&#123;username&#125;&#125;
+                              </button>
+                            </div>
+                          </div>
+                          <Textarea
+                            className="min-h-[50px] resize-none border border-black/10 bg-white focus-visible:ring-1 focus-visible:ring-[var(--arc,#ea580c)] p-2 text-xs rounded-lg"
+                            value={config.fallbackCommentReply}
+                            onChange={(event) =>
+                              update({
+                                fallbackCommentReply: event.target.value,
+                              })
+                            }
+                            placeholder={
+                              config.followGateMode === "dm"
+                                ? "Hey! Please follow our account first so I can send you the link!"
+                                : "Please follow our account first so we can send you the link!"
+                            }
+                          />
+                        </div>
                       </motion.div>
                     )}
                   </div>

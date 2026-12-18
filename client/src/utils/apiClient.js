@@ -14,40 +14,77 @@ const apiClient = axios.create({
   },
 });
 
-const isTokenValid = (token, marginSeconds = 30) => {
+export const isUsableAuthToken = (token) => {
   if (!token || typeof token !== 'string') return false;
   const trimmed = token.trim();
-  if (trimmed === 'null' || trimmed === 'undefined') return false;
-  const parts = trimmed.split('.');
-  if (parts.length !== 3) return false;
+  return trimmed !== 'null' && trimmed !== 'undefined' && trimmed.split('.').length === 3;
+};
 
+function decodeJwtPayload(token) {
+  if (!isUsableAuthToken(token)) return null;
+  const parts = token.trim().split('.');
+  const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
   try {
-    const base64Url = parts[1];
-    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
     const jsonPayload = decodeURIComponent(
       atob(base64)
         .split('')
         .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
         .join('')
     );
-    const decoded = JSON.parse(jsonPayload);
-    if (!decoded || typeof decoded.exp !== 'number') {
-      return true; // No expiration claim, consider usable
-    }
-    const now = Math.floor(Date.now() / 1000);
-    return decoded.exp - now > marginSeconds;
+    return JSON.parse(jsonPayload);
   } catch {
-    return false;
+    try {
+      return JSON.parse(atob(base64));
+    } catch {
+      return null;
+    }
   }
+}
+
+export function getTokenExp(token) {
+  const payload = decodeJwtPayload(token);
+  return payload?.exp ? Number(payload.exp) : 0;
+}
+
+const isTokenValid = (token, marginSeconds = 30) => {
+  const payload = decodeJwtPayload(token);
+  if (!payload) return false;
+  if (typeof payload.exp !== 'number') {
+    return true; // No expiration claim, consider usable
+  }
+  const now = Math.floor(Date.now() / 1000);
+  return payload.exp - now > marginSeconds;
 };
 
 // In-memory token cache to avoid hammering Supabase Auth on every HTTP request
 let cachedToken = null;
+let cachedExpiresAt = 0;
 let refreshPromise = null;
 
+export function clearTokenCache() {
+  cachedToken = null;
+  cachedExpiresAt = 0;
+}
+
+export function setCachedToken(token, expiresAt = null) {
+  if (isUsableAuthToken(token)) {
+    cachedToken = token;
+    cachedExpiresAt = expiresAt || getTokenExp(token) || (Math.floor(Date.now() / 1000) + 3600);
+    localStorage.setItem('quickpost_token', token);
+  } else {
+    clearTokenCache();
+  }
+}
+
 async function getOrRefreshValidToken() {
-  if (isTokenValid(cachedToken, 30)) {
-    return cachedToken;
+  const now = Math.floor(Date.now() / 1000);
+
+  if (cachedToken && cachedExpiresAt - now > 30 && isTokenValid(cachedToken, 30)) {
+    const local = localStorage.getItem('quickpost_token');
+    // Invalidate in-memory cache if localStorage was cleared or swapped out
+    if (!local || local === cachedToken) {
+      return cachedToken;
+    }
   }
 
   if (refreshPromise) {
@@ -59,8 +96,7 @@ async function getOrRefreshValidToken() {
       const { data: { session }, error: sessionError } = await supabase.auth.getSession();
 
       if (!sessionError && session?.access_token && isTokenValid(session.access_token, 30)) {
-        cachedToken = session.access_token;
-        localStorage.setItem('quickpost_token', session.access_token);
+        setCachedToken(session.access_token, session.expires_at);
         return session.access_token;
       }
 
@@ -68,27 +104,28 @@ async function getOrRefreshValidToken() {
       const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
       if (!refreshError && refreshed?.session?.access_token && isTokenValid(refreshed.session.access_token, 10)) {
         const token = refreshed.session.access_token;
-        cachedToken = token;
-        localStorage.setItem('quickpost_token', token);
+        setCachedToken(token, refreshed.session.expires_at);
         return token;
       }
 
       const fallback = localStorage.getItem('quickpost_token');
       if (isTokenValid(fallback, 10)) {
-        cachedToken = fallback;
+        const exp = getTokenExp(fallback);
+        setCachedToken(fallback, exp || (Math.floor(Date.now() / 1000) + 60));
         return fallback;
       }
 
-      cachedToken = null;
+      clearTokenCache();
       return null;
     } catch (err) {
       console.warn('[apiClient] Error resolving session:', err);
       const fallback = localStorage.getItem('quickpost_token');
       if (isTokenValid(fallback, 10)) {
-        cachedToken = fallback;
+        const exp = getTokenExp(fallback);
+        setCachedToken(fallback, exp || (Math.floor(Date.now() / 1000) + 60));
         return fallback;
       }
-      cachedToken = null;
+      clearTokenCache();
       return null;
     } finally {
       refreshPromise = null;
@@ -101,6 +138,11 @@ async function getOrRefreshValidToken() {
 // Request interceptor to add auth token dynamically from Supabase session
 apiClient.interceptors.request.use(
   async (config) => {
+    // If request already has an explicitly refreshed Authorization header, don't overwrite it
+    if (config._skipTokenInterceptor && config.headers?.Authorization) {
+      return config;
+    }
+
     try {
       const token = await getOrRefreshValidToken();
       if (token) {
@@ -126,9 +168,10 @@ apiClient.interceptors.response.use(
 
     if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
       originalRequest._retry = true;
+      // Immediately clear stale in-memory token so subsequent calls don't resend it
+      clearTokenCache();
 
       try {
-        cachedToken = null;
         if (!refreshPromise) {
           refreshPromise = (async () => {
             try {
@@ -147,15 +190,17 @@ apiClient.interceptors.response.use(
 
         const newToken = await refreshPromise;
         if (newToken) {
-          cachedToken = newToken;
-          localStorage.setItem('quickpost_token', newToken);
+          setCachedToken(newToken);
           originalRequest.headers.Authorization = `Bearer ${newToken}`;
+          originalRequest._skipTokenInterceptor = true;
           return apiClient(originalRequest);
         }
       } catch (retryErr) {
         console.warn('[apiClient] Session refresh retry failed:', retryErr);
       }
 
+      // If refresh failed completely
+      clearTokenCache();
       console.warn('[apiClient] 401 Unauthorized received:', originalRequest.url);
       const isPublicPage = window.location.pathname === '/login' || 
                            window.location.pathname === '/register' || 

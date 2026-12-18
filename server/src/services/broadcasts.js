@@ -63,7 +63,7 @@ export async function saveBroadcast(
       media_urls: mediaUrls,           // Store all URLs
       thumbnail_url: thumbnailUrl,     // Preview thumbnail URL
       selected_channels: platformData.selectedChannels || [],
-      platform_data: { ...platformData, results },
+      platform_data: { ...platformData, results, completedChannels: [...new Set([...(platformData.completedChannels || []), ...Object.entries(results).filter(([, result]) => result?.success === true).map(([channel]) => channel)])] },
 
       // Instagram results
       instagram_success: results.instagram?.success || false,
@@ -165,7 +165,7 @@ export async function updateBroadcastResults(
   try {
     const updateData = {
       status: status,
-      posted_at: status === "sent" ? new Date().toISOString() : null,
+      posted_at: (status === "sent" || status === "partially_sent") ? new Date().toISOString() : null,
       processing_started_at: null,
     };
 
@@ -480,7 +480,7 @@ export async function getScheduledBroadcasts(userId) {
       .from('broadcasts')
       .select('*')
       .eq('user_id', userId)
-      .in('status', ['scheduled', 'queued', 'processing', 'failed', 'cancelled', 'sent'])
+      .in('status', ['scheduled', 'queued', 'processing', 'failed', 'cancelled', 'sent', 'partially_sent'])
       .order('scheduled_for', { ascending: true });
 
     if (error) throw error;

@@ -22,6 +22,7 @@ import React, {
 } from 'react';
 import apiClient from '../utils/apiClient';
 import { useAuth } from './AuthContext';
+import toast from 'react-hot-toast';
 
 /**
  * @typedef {Object} UploadJob
@@ -93,6 +94,12 @@ export function UploadJobProvider({ children }) {
           }
 
           if (serverJob.status === 'completed') {
+            if (Array.isArray(serverJob.meta?.warnings) && serverJob.meta.warnings.length > 0) {
+              toast(serverJob.meta.warnings[0], {
+                icon: '⚠️',
+                duration: 6500,
+              });
+            }
             window.dispatchEvent(
               new CustomEvent('quickpost_broadcast_completed', { detail: serverJob })
             );

@@ -6,12 +6,13 @@
   "type": "module",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch --watch-path=src src/index.js",
+    "dev": "node --watch --watch-path=src --watch-path=.env src/index.js",
     "worker:trends:youtube": "node src/workers/trendYoutubeWorker.js",
     "worker:trends:reddit": "node src/workers/trendRedditWorker.js",
     "worker:trends:bluesky": "node src/workers/trendBlueskyWorker.js",
     "redis:inspect": "node scripts/inspectRedis.js",
-    "worker:inbox": "node src/workers/unifiedInboxWorker.js"
+    "worker:inbox": "node src/workers/unifiedInboxWorker.js",
+    "test:autodm-followups": "node test/autodmFollowups.node.mjs"
   },
   "keywords": [
     "social-media",

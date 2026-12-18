@@ -14,7 +14,7 @@ function jsonRes(status: number, body: Record<string, unknown>): Response {
 }
 
 // Plans that include Social Pilot access mapping dictionary
-const HUB_PLAN_MAPPING: Record<string, "free" | "slite" | "sgrowth"> = {
+const HUB_PLAN_MAPPING: Record<string, "free" | "slite" | "sgrowth" | "gap_core" | "gap_scale"> = {
   "free": "free",
   "free_trial": "free",
   "social_pilot_starter": "slite",
@@ -22,23 +22,32 @@ const HUB_PLAN_MAPPING: Record<string, "free" | "slite" | "sgrowth"> = {
   "social_pilot_pro": "sgrowth",
   "social_pilot_quarterly": "slite",
   "social_pilot_half_yearly": "slite",
-  "all_in_one_bundle": "sgrowth",
-  "all_in_one_bundle_monthly": "sgrowth",
-  "all_in_one_bundle_quarterly": "sgrowth",
-  "all_in_one_bundle_half_yearly": "sgrowth",
-  "all_in_one_bundle_yearly": "sgrowth",
-  "custom_bundle": "sgrowth",
-  "custom_bundle_monthly": "sgrowth",
-  "custom_bundle_quarterly": "sgrowth",
-  "custom_bundle_half_yearly": "sgrowth",
-  "custom_bundle_yearly": "sgrowth",
-  "custom": "sgrowth",
-  "gap_core": "sgrowth",
-  "gap_max": "sgrowth",
-  "gap_ultimate_ecosystem": "sgrowth",
+  "all_in_one_bundle": "gap_core",
+  "all_in_one_bundle_monthly": "gap_core",
+  "all_in_one_bundle_quarterly": "gap_core",
+  "all_in_one_bundle_half_yearly": "gap_core",
+  "all_in_one_bundle_yearly": "gap_core",
+  "custom_bundle": "gap_core",
+  "custom_bundle_monthly": "gap_core",
+  "custom_bundle_quarterly": "gap_core",
+  "custom_bundle_half_yearly": "gap_core",
+  "custom_bundle_yearly": "gap_core",
+  "custom": "gap_core",
+  "gap_core": "gap_core",
+  "gap core": "gap_core",
+  "gap_max": "gap_core",
+  "gap_ultimate_ecosystem": "gap_core",
+  "gap_scale": "gap_scale",
+  "gap_scale_quarterly": "gap_scale",
+  "gap_scale_half_yearly": "gap_scale",
+  "gap_scale_yearly": "gap_scale",
+  "gap_enterprise": "gap_scale",
+  "gap_enterprice": "gap_scale",
+  "gap enterprise": "gap_scale",
   "spstarter": "slite",
   "spgrowth": "sgrowth",
-  "enterprise": "sgrowth",
+  "enterprise": "gap_scale",
+  "enterprice": "gap_scale",
 };
 
 Deno.serve(async (req: Request) => {
@@ -113,7 +122,13 @@ Deno.serve(async (req: Request) => {
     }
 
     // null expires_at in payload must not accidentally erase existing valid non-null expires_at in DB
-    const finalExpiresAt = expires_at || existingSub?.expires_at || null;
+    // unless the plan is explicitly being downgraded/revoked
+    const isRevoke =
+      mappedPlan === "free" &&
+      (!rawStatus || ["inactive", "expired", "canceled", "cancelled"].includes(rawStatus));
+    const finalExpiresAt = isRevoke
+      ? (expires_at || new Date().toISOString())
+      : (expires_at || existingSub?.expires_at || null);
 
     // ── Upsert into hub_subscriptions (email as primary key) ──────────────
     const record: Record<string, unknown> = {

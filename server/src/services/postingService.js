@@ -1,3 +1,8 @@
+import {
+  attachInstagramMetadataToSocialpilotPost,
+  publishToSocialpilot,
+  resolveSocialProfile,
+} from "./socialpilotPublishing.js";
 import fs from 'fs';
 import { getTokensForUser } from './supabase.js';
 import { postToInstagram, postImageToInstagram, postCarouselToInstagram, postStoryToInstagram } from './instagram.js';
@@ -58,6 +63,28 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
 
     const results = { mediaUrl: primaryMediaUrl, mediaUrls: mediaUrls };
     let platformPromises = [];
+    // Publish to SocialPilot Trend Feed only when user opted in
+    const shouldPublishSocialpilot =
+      channels.includes('socialpilot') || platData?.socialpilot?.enabled === true;
+    if (shouldPublishSocialpilot) {
+      const socialProfile = resolveSocialProfile(channels, tokens);
+      const autoCover = coverImageUrl || (isVideo && typeof mediaUrls?.[0] === 'string' ? mediaUrls[0].replace(/\.[^/.]+$/, '.jpg') : null);
+      platformPromises.push(
+        publishToSocialpilot({
+          userId,
+          publicationKey: platData?.sourceJobId || platData?.source_job_id || broadcastId,
+          caption,
+          mediaUrls,
+          mediaType,
+          thumbnailUrl: autoCover,
+          channels,
+          targetUsername: socialProfile.targetUsername,
+          targetPlatform: socialProfile.targetPlatform,
+          targetAvatarUrl: socialProfile.avatarUrl,
+        }).then(result => ({ platform: 'socialpilot', result }))
+      );
+    }
+
 
     for (const account of resolveSocialPublishChannels('pinterest', channels, tokens.pinterestAccounts || [])) {
       const resolvedCaption = resolveMentions(platData?.pinterest?.title || caption, 'pinterest', account);
@@ -122,21 +149,28 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
           }
           const freshInstagramTokens = await getValidInstagramTokensForPosting(userId, currentTokens);
           const resolvedCaption = resolveMentions(caption, 'instagram', freshInstagramTokens);
+          const igOptions = {
+            ...(platData?.instagram || {}),
+            ...(platData?.instagram?.firstComment
+              ? { firstComment: resolveMentions(platData.instagram.firstComment, 'instagram', freshInstagramTokens) }
+              : {}),
+          };
+          const igTokensWithOptions = { ...freshInstagramTokens, instagramOptions: igOptions };
           let instagramAction;
           if (instagramPostType === 'story') {
             const storyUrl = isVideo
               ? mediaUrls[filePaths.findIndex(p => p.includes('video-'))] || primaryMediaUrl
               : primaryMediaUrl;
-            instagramAction = postStoryToInstagram(storyUrl, resolvedCaption, freshInstagramTokens, mediaType, null, platData?.instagramAspectRatio);
+            instagramAction = postStoryToInstagram(storyUrl, resolvedCaption, igTokensWithOptions, mediaType, null, platData?.instagramAspectRatio);
           } else if (mediaUrls.length > 1) {
-            instagramAction = postCarouselToInstagram(mediaUrls, resolvedCaption, freshInstagramTokens, platData?.instagramAspectRatio);
+            instagramAction = postCarouselToInstagram(mediaUrls, resolvedCaption, igTokensWithOptions, platData?.instagramAspectRatio);
           } else if (isVideo) {
             const igCover = platData?.instagram?.coverUrl || platData?.instagramCoverUrl || coverImageUrl;
-            const igTokens = { ...freshInstagramTokens, coverUrl: igCover };
+            const igTokens = { ...igTokensWithOptions, coverUrl: igCover };
             const videoUrl = mediaUrls[filePaths.findIndex(p => p.includes('video-'))] || primaryMediaUrl;
-            instagramAction = postToInstagram(videoUrl, resolvedCaption, igTokens, null, platData?.instagramAspectRatio);
+            instagramAction = postToInstagram(videoUrl, resolvedCaption, igTokens, null, platData?.instagramAspectRatio, igOptions);
           } else {
-            instagramAction = postImageToInstagram(primaryMediaUrl, resolvedCaption, freshInstagramTokens, platData?.instagramAspectRatio);
+            instagramAction = postImageToInstagram(primaryMediaUrl, resolvedCaption, igTokensWithOptions, platData?.instagramAspectRatio, igOptions);
           }
           platformPromises.push(instagramAction.then(result => ({ platform: platformKey, result })));
         }
@@ -322,6 +356,7 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
       .filter(([platform, result]) =>
         !['mediaUrl', 'mediaUrls', 'instagramAccounts'].includes(platform) &&
         !(platform === 'instagram' && results.instagramAccounts) &&
+        !(platform === 'socialpilot' && !channels.includes('socialpilot')) &&
         result?.success === false
       )
       .map(([platform, result]) => {
@@ -337,23 +372,46 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
       });
     const failedPlatforms = failedPlatformEntries.map((failure) => `${failure.platform}: ${failure.error}`);
 
+    const succeededPlatforms = Object.entries(results)
+      .filter(([platform, result]) =>
+        !['mediaUrl', 'mediaUrls', 'instagramAccounts'].includes(platform) &&
+        !(platform === 'instagram' && results.instagramAccounts) &&
+        !(platform === 'socialpilot' && !channels.includes('socialpilot')) &&
+        result?.success === true
+      );
+
     if (failedPlatforms.length > 0) {
-      await updateBroadcastResults(broadcastId, results, 'failed');
-      const requiresReconnect = failedPlatformEntries.some((failure) =>
-        (failure.platform === 'instagram' || failure.rawPlatform?.startsWith('instagram:')) && isInstagramAuthError(failure.rawError || failure.error)
-      );
-      const error = new Error(
-        `${requiresReconnect ? 'REAUTH_REQUIRED: ' : ''}Platform publishing failed - ${failedPlatforms.join(' | ')}`
-      );
-      if (requiresReconnect) {
-        error.code = 'REAUTH_REQUIRED';
-        error.statusCode = 401;
+      if (succeededPlatforms.length > 0) {
+        await updateBroadcastResults(broadcastId, results, 'partially_sent');
+      } else {
+        await updateBroadcastResults(broadcastId, results, 'failed');
+        const requiresReconnect = failedPlatformEntries.some((failure) =>
+          (failure.platform === 'instagram' || failure.rawPlatform?.startsWith('instagram:')) && isInstagramAuthError(failure.rawError || failure.error)
+        );
+        const error = new Error(
+          `${requiresReconnect ? 'REAUTH_REQUIRED: ' : ''}Platform publishing failed - ${failedPlatforms.join(' | ')}`
+        );
+        if (requiresReconnect) {
+          error.code = 'REAUTH_REQUIRED';
+          error.statusCode = 401;
+        }
+        throw error;
       }
-      throw error;
+    } else {
+      // Update DB with results
+      await updateBroadcastResults(broadcastId, results, 'sent');
     }
 
-    // Update DB with results
-    await updateBroadcastResults(broadcastId, results, 'sent');
+    if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
+      void attachInstagramMetadataToSocialpilotPost(
+        userId,
+        platData?.sourceJobId || platData?.source_job_id || broadcastId,
+        {
+          instagramMediaId: results.instagram.mediaId,
+          instagramUrl: results.instagram.url || results.instagram.permalink,
+        }
+      );
+    }
 
     if (platData?.autoDMConfig?.enabled && instagramPostType !== 'story' && results.instagram?.success) {
       try {

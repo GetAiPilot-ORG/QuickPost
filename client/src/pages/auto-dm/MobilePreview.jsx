@@ -111,6 +111,7 @@ export default function MobilePreview({
   commentReplyEnabled,
   autoLikeComment = false,
   requireFollow,
+  followGateMode = 'comment_reply',
   fallbackCommentReply,
   activeTab = 'Post',
   onTabChange,
@@ -318,7 +319,11 @@ export default function MobilePreview({
               strokeWidth={1.5}
             />
           </div>
-          {commentReplyEnabled ? (
+          {requireFollow && !previewAsFollower && followGateMode === 'dm' && responseFlow?.opening_message_enabled === false ? (
+            <div className="ml-11 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-2.5 py-2 text-[10px] text-gray-500">
+              Non-follower prompt is sent privately in DM instead of a public comment reply.
+            </div>
+          ) : commentReplyEnabled ? (
             <div className="flex gap-3 pl-11">
               <Avatar src={avatar} username={username} className="h-7 w-7" />
               <div className="min-w-0 flex-1">
@@ -327,8 +332,8 @@ export default function MobilePreview({
                 </p>
                 <p className="text-[11px] leading-[1.3] mt-0.5 text-black">
                   {formatPreviewTemplate(
-                    requireFollow && !previewAsFollower 
-                      ? fallbackCommentReply || 'Please follow our account to receive the link!' 
+                    requireFollow && !previewAsFollower && followGateMode === 'comment_reply'
+                      ? fallbackCommentReply || 'Please follow our account to receive the link!'
                       : commentReplyText || 'Check your DM'
                   )}
                 </p>
@@ -381,29 +386,74 @@ export default function MobilePreview({
           <Video className="h-5 w-5 text-black" />
         </div>
       </div>
-      <div className="flex flex-1 flex-col gap-3 px-3 py-4">
-        <div className="flex max-w-[240px] items-end gap-2">
-          <Avatar src={avatar} username={username} className="h-5 w-5 shrink-0" />
-          <div className="rounded-[18px] rounded-tl-sm bg-[#f0f0f0] p-3">
-            <p className="whitespace-pre-line text-[11px] font-normal leading-[1.35]">{formatPreviewTemplate(openingMessage)}</p>
-            <div className="mt-2 rounded-lg bg-white border border-gray-200 px-3 py-1.5 text-center text-[10px] font-semibold text-[#0095f6]">
-              {openingButton}
-            </div>
+      <div className="flex flex-1 flex-col gap-3 px-3 py-4 overflow-y-auto" style={{ scrollbarWidth: 'none' }}>
+        {requireFollow && !previewAsFollower && followGateMode === 'comment_reply' ? (
+          <div className="my-auto rounded-2xl border border-dashed border-gray-200 bg-gray-50 p-4 text-center text-[11px] text-gray-500">
+            Non-followers get your follow prompt as a public comment reply instead of this DM.
           </div>
-        </div>
-        <div className="ml-auto rounded-[18px] rounded-br-sm bg-[#7357f6] px-4 py-2 text-[11px] font-normal text-white max-w-[220px] text-left leading-[1.35]">
-          {openingButton}
-        </div>
-        {(!responseFlow?.nodes || !Array.isArray(responseFlow.nodes) || responseFlow.nodes.length === 0) ? (
-            <div className="mt-4 flex items-center gap-2">
-              <Avatar src={avatar} username={username} className="h-5 w-5 shrink-0" />
-              <div className="rounded-[18px] rounded-tl-sm bg-[#f0f0f0] px-4 py-2 text-[11px] font-normal text-gray-500">
-                Write a message
+        ) : requireFollow && !previewAsFollower && followGateMode === 'dm' ? (
+          <>
+            {responseFlow?.opening_message_enabled !== false && (
+              <>
+                <div className="flex max-w-[240px] items-end gap-2">
+                  <Avatar src={avatar} username={username} className="h-5 w-5 shrink-0" />
+                  <div className="rounded-[18px] rounded-tl-sm bg-[#f0f0f0] p-3">
+                    <p className="whitespace-pre-line text-[11px] font-normal leading-[1.35]">{formatPreviewTemplate(openingMessage)}</p>
+                    <div className="mt-2 rounded-lg bg-white border border-gray-200 px-3 py-1.5 text-center text-[10px] font-semibold text-[#0095f6]">
+                      {openingButton}
+                    </div>
+                  </div>
+                </div>
+                <div className="ml-auto rounded-[18px] rounded-br-sm bg-[#7357f6] px-4 py-2 text-[11px] font-normal text-white max-w-[220px] text-left leading-[1.35]">
+                  {openingButton}
+                </div>
+              </>
+            )}
+            <div className="flex flex-col gap-1.5">
+              <span className="self-start rounded-full bg-amber-50 px-2.5 py-0.5 text-[9.5px] font-semibold text-amber-700 border border-amber-200">
+                Follow Gate DM (Non-follower)
+              </span>
+              <div className="flex max-w-[240px] items-end gap-2">
+                <Avatar src={avatar} username={username} className="h-5 w-5 shrink-0" />
+                <div className="rounded-[18px] rounded-tl-sm bg-[#f0f0f0] p-3 text-black">
+                  <p className="whitespace-pre-line text-[11px] font-normal leading-[1.35]">
+                    {formatPreviewTemplate(fallbackCommentReply || 'Please follow our account to receive the link!')}
+                  </p>
+                  {responseFlow?.opening_message_enabled !== false && (
+                    <div className="mt-2 rounded-lg bg-white border border-gray-200 px-3 py-1.5 text-center text-[10px] font-semibold text-[#0095f6]">
+                      I&apos;ve Followed
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          ) : (
-            responseFlow.nodes.map(renderFlowNode)
-          )}
+          </>
+        ) : (
+          <>
+            <div className="flex max-w-[240px] items-end gap-2">
+              <Avatar src={avatar} username={username} className="h-5 w-5 shrink-0" />
+              <div className="rounded-[18px] rounded-tl-sm bg-[#f0f0f0] p-3">
+                <p className="whitespace-pre-line text-[11px] font-normal leading-[1.35]">{formatPreviewTemplate(openingMessage)}</p>
+                <div className="mt-2 rounded-lg bg-white border border-gray-200 px-3 py-1.5 text-center text-[10px] font-semibold text-[#0095f6]">
+                  {openingButton}
+                </div>
+              </div>
+            </div>
+            <div className="ml-auto rounded-[18px] rounded-br-sm bg-[#7357f6] px-4 py-2 text-[11px] font-normal text-white max-w-[220px] text-left leading-[1.35]">
+              {openingButton}
+            </div>
+            {(!responseFlow?.nodes || !Array.isArray(responseFlow.nodes) || responseFlow.nodes.length === 0) ? (
+                <div className="mt-4 flex items-center gap-2">
+                  <Avatar src={avatar} username={username} className="h-5 w-5 shrink-0" />
+                  <div className="rounded-[18px] rounded-tl-sm bg-[#f0f0f0] px-4 py-2 text-[11px] font-normal text-gray-500">
+                    Write a message
+                  </div>
+                </div>
+              ) : (
+                responseFlow.nodes.map(renderFlowNode)
+              )}
+          </>
+        )}
       </div>
       <div className="px-3 pb-4">
         <div className="flex h-10 items-center rounded-full bg-gray-100 px-2">
@@ -426,7 +476,7 @@ export default function MobilePreview({
       className="flex flex-col items-center origin-top transition-all duration-300"
       style={{ transform: `scale(${scale})` }}
     >
-      {requireFollow && activeTab === 'Comments' && (
+      {requireFollow && (activeTab === 'Comments' || activeTab === 'DM') && (
         <div className="mb-6 flex items-center gap-2 rounded-full bg-white px-3 py-1.5 shadow-sm ring-1 ring-black/5 text-[11px]">
           <span className={previewAsFollower ? "font-semibold text-primary" : "text-gray-400"}>Following</span>
           <Switch 

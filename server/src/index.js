@@ -1,8 +1,21 @@
+import dns from 'dns';
 import express from 'express';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on runtimes without setDefaultResultOrder
+}
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import 'dotenv/config';
+import dotenv from 'dotenv';
+
+const __earlyDirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({
+  path: path.resolve(__earlyDirname, '../.env'),
+  override: process.env.NODE_ENV !== 'production',
+});
 
 import broadcastRouter from './routes/broadcast.js';
 import authRouter from './routes/auth.js';
@@ -19,6 +32,7 @@ import billingRouter from './routes/billing.js';
 import youtubeRouter from './routes/youtube.js';
 import inboxRouter from './routes/inbox.js';
 import { initScheduler } from './services/scheduler.js';
+import { initAutoDMFollowups } from './services/autodmFollowupScheduler.js';
 import supabase from './services/supabase.js';
 import { processInstagramWebhook } from './services/instapilot.js';
 import { persistInstagramWebhookToUnifiedInbox } from './services/unifiedInboxWebhook.js';
@@ -37,6 +51,9 @@ const allowedOrigins = [
   CLIENT_URL,
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'http://localhost:8081',
+  'http://127.0.0.1:8081',
+  'http://localhost:19006',
   'https://social.getaipilot.in',
   'https://api.getaipilot.in',
   'https://getaipilot.in',
@@ -401,6 +418,7 @@ const server = app.listen(PORT, () => {
 
   // Initialize Post Scheduler
   initScheduler();
+  initAutoDMFollowups();
 
   console.log(`\n✨ Ready to broadcast!\n`);
 });

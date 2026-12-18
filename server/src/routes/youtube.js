@@ -2,6 +2,7 @@ import express from "express";
 import { authenticateUser } from "../middleware/authenticateUser.js";
 import supabase, { getConnectedAccounts } from "../services/supabase.js";
 import googleOAuth from "../services/googleOAuth.js";
+import { reconcileYouTubeChannelStats } from "../utils/youtubeStats.js";
 
 const router = express.Router();
 
@@ -12,8 +13,9 @@ router.get("/accounts", authenticateUser, async (req, res) => {
     const enriched = await Promise.all(accounts.map(async (account) => {
       try {
         const accessToken = await googleOAuth.getValidAccessToken(req.user.userId, account.id);
-        const health = await googleOAuth.getChannelHealth(accessToken);
-        const videos = await googleOAuth.listChannelUploads(accessToken, health.uploadsPlaylistId);
+        const rawHealth = await googleOAuth.getChannelHealth(accessToken);
+        const videos = await googleOAuth.listChannelUploads(accessToken, rawHealth.uploadsPlaylistId);
+        const health = reconcileYouTubeChannelStats(rawHealth, videos);
 
         // Background sync thumbnail if it differs to fix connected accounts list missing pictures
         if (health.thumbnail && health.thumbnail !== account.profilePicture) {

@@ -6,7 +6,7 @@ import React, {
   useCallback,
   useMemo,
 } from "react";
-import apiClient from "../utils/apiClient";
+import apiClient, { clearTokenCache, setCachedToken } from "../utils/apiClient";
 import { supabase } from "../lib/supabase";
 
 const AuthContext = createContext(null);
@@ -167,9 +167,7 @@ export function AuthProvider({ children }) {
       setSession(currentSession);
 
       if (currentSession) {
-        if (currentSession.access_token) {
-          localStorage.setItem("quickpost_token", currentSession.access_token);
-        }
+        setCachedToken(currentSession.access_token, currentSession.expires_at);
         setUser(prev => buildSessionUser(currentSession.user, prev));
 
         // When a token is refreshed (TOKEN_REFRESHED), we only need to update
@@ -193,7 +191,15 @@ export function AuthProvider({ children }) {
       } else {
         initialized = true;
         setUser(null);
+        clearTokenCache();
         localStorage.removeItem("quickpost_token");
+        try {
+          Object.keys(localStorage).forEach((k) => {
+            if (k.startsWith("qp_trend_")) {
+              localStorage.removeItem(k);
+            }
+          });
+        } catch { }
         setProfileLoading(false);
         setConnectedAccounts(EMPTY_CONNECTED_ACCOUNTS);
       }
