@@ -6,7 +6,7 @@ import React, {
   useCallback,
   useMemo,
 } from "react";
-import apiClient, { clearTokenCache, setCachedToken } from "../utils/apiClient";
+import apiClient from "../utils/apiClient";
 import { supabase } from "../lib/supabase";
 
 const AuthContext = createContext(null);
@@ -191,15 +191,7 @@ export function AuthProvider({ children }) {
       } else {
         initialized = true;
         setUser(null);
-        clearTokenCache();
         localStorage.removeItem("quickpost_token");
-        try {
-          Object.keys(localStorage).forEach((k) => {
-            if (k.startsWith("qp_trend_")) {
-              localStorage.removeItem(k);
-            }
-          });
-        } catch { }
         setProfileLoading(false);
         setConnectedAccounts(EMPTY_CONNECTED_ACCOUNTS);
       }
