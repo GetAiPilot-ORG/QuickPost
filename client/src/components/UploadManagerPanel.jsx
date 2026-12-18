@@ -89,15 +89,17 @@ const JobCard = React.forwardRef(function JobCard({ job, onRetry, onDismiss }, r
   const fileCount = meta?.fileCount || 1;
   const previewUrl = meta?.previewUrl || null;
   const requiresReconnect = Boolean(meta?.requiresReconnect || meta?.retryDisabled);
+  const warnings = Array.isArray(meta?.warnings) ? meta.warnings.filter(Boolean) : [];
+  const hasWarnings = warnings.length > 0;
 
   useEffect(() => {
     if (status === 'completed') {
       const timer = setTimeout(() => {
         onDismiss(job.id);
-      }, 3000);
+      }, hasWarnings ? 10000 : 3000);
       return () => clearTimeout(timer);
     }
-  }, [status, job.id, onDismiss]);
+  }, [status, job.id, onDismiss, hasWarnings]);
 
   return (
     <motion.div
@@ -166,6 +168,17 @@ const JobCard = React.forwardRef(function JobCard({ job, onRetry, onDismiss }, r
             {isFailed ? displayError : formatStepDescription(step)}
           </p>
 
+          {isDone && hasWarnings && (
+            <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-1.5 text-[11px] text-amber-800 leading-snug space-y-1">
+              {warnings.map((w, idx) => (
+                <div key={idx} className="flex items-start gap-1.5">
+                  <AlertTriangle size={12} className="mt-0.5 shrink-0 text-amber-600" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="mt-3.5 relative h-1.5 overflow-hidden rounded-full bg-stone-100">
             <motion.div
               className={`h-full rounded-full ${isFailed ? 'bg-red-500' : isDone ? 'bg-green-500' : 'bg-neutral-900'} ${p.glow} shadow-sm`}
@@ -189,14 +202,15 @@ const JobCard = React.forwardRef(function JobCard({ job, onRetry, onDismiss }, r
 
             <div className="flex items-center">
               {channels.slice(0, 6).map((ch, i) => {
-                const src = PLATFORM_ICONS[ch];
+                const baseChannel = String(ch || '').split(':')[0];
+                const src = PLATFORM_ICONS[baseChannel];
                 return src ? (
                   <div 
-                    key={ch} 
+                    key={`${ch}-${i}`} 
                     className="relative -ml-1.5 flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-white bg-white shadow-sm first:ml-0"
                     style={{ zIndex: 6 - i }}
                   >
-                    <img src={src} alt={ch} className="h-full w-full object-cover" />
+                    <img src={src} alt={baseChannel} className="h-full w-full object-cover" />
                   </div>
                 ) : null;
               })}

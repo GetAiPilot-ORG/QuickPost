@@ -9,7 +9,13 @@ try {
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import 'dotenv/config';
+import dotenv from 'dotenv';
+
+const __earlyDirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({
+  path: path.resolve(__earlyDirname, '../.env'),
+  override: process.env.NODE_ENV !== 'production',
+});
 
 import broadcastRouter from './routes/broadcast.js';
 import authRouter from './routes/auth.js';

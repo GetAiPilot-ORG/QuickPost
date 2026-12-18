@@ -149,21 +149,28 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
           }
           const freshInstagramTokens = await getValidInstagramTokensForPosting(userId, currentTokens);
           const resolvedCaption = resolveMentions(caption, 'instagram', freshInstagramTokens);
+          const igOptions = {
+            ...(platData?.instagram || {}),
+            ...(platData?.instagram?.firstComment
+              ? { firstComment: resolveMentions(platData.instagram.firstComment, 'instagram', freshInstagramTokens) }
+              : {}),
+          };
+          const igTokensWithOptions = { ...freshInstagramTokens, instagramOptions: igOptions };
           let instagramAction;
           if (instagramPostType === 'story') {
             const storyUrl = isVideo
               ? mediaUrls[filePaths.findIndex(p => p.includes('video-'))] || primaryMediaUrl
               : primaryMediaUrl;
-            instagramAction = postStoryToInstagram(storyUrl, resolvedCaption, freshInstagramTokens, mediaType, null, platData?.instagramAspectRatio);
+            instagramAction = postStoryToInstagram(storyUrl, resolvedCaption, igTokensWithOptions, mediaType, null, platData?.instagramAspectRatio);
           } else if (mediaUrls.length > 1) {
-            instagramAction = postCarouselToInstagram(mediaUrls, resolvedCaption, freshInstagramTokens, platData?.instagramAspectRatio);
+            instagramAction = postCarouselToInstagram(mediaUrls, resolvedCaption, igTokensWithOptions, platData?.instagramAspectRatio);
           } else if (isVideo) {
             const igCover = platData?.instagram?.coverUrl || platData?.instagramCoverUrl || coverImageUrl;
-            const igTokens = { ...freshInstagramTokens, coverUrl: igCover };
+            const igTokens = { ...igTokensWithOptions, coverUrl: igCover };
             const videoUrl = mediaUrls[filePaths.findIndex(p => p.includes('video-'))] || primaryMediaUrl;
-            instagramAction = postToInstagram(videoUrl, resolvedCaption, igTokens, null, platData?.instagramAspectRatio);
+            instagramAction = postToInstagram(videoUrl, resolvedCaption, igTokens, null, platData?.instagramAspectRatio, igOptions);
           } else {
-            instagramAction = postImageToInstagram(primaryMediaUrl, resolvedCaption, freshInstagramTokens, platData?.instagramAspectRatio);
+            instagramAction = postImageToInstagram(primaryMediaUrl, resolvedCaption, igTokensWithOptions, platData?.instagramAspectRatio, igOptions);
           }
           platformPromises.push(instagramAction.then(result => ({ platform: platformKey, result })));
         }

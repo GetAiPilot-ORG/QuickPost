@@ -600,6 +600,7 @@ export async function importInstagramAccountToAutoDM(user, targetInstagramAccoun
     access_token_encrypted: encryptedTokenBundle,
     token_expires_at:
       socialInstagram.token_expiry || new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString(),
+    token_status: 'active',
     is_connected: true,
     followers_count: liveProfile?.followers_count || profile.followers_count || null,
     media_count: liveProfile?.media_count || profile.media_count || null,
@@ -759,14 +760,25 @@ function isForeignKeyViolation(error, constraintName) {
   );
 }
 
+function normalizeFollowGateMode(value) {
+  return String(value || '').trim().toLowerCase() === 'dm' ? 'dm' : 'comment_reply';
+}
+
 function cleanAutomationPayload(payload = {}, user, { includeUserId = true } = {}) {
   const {
     id,
     created_at,
     updated_at,
     user_id,
+    follow_gate_mode,
+    followGateMode,
     ...rest
   } = payload;
+
+  const requestedFollowGateMode =
+    follow_gate_mode ??
+    followGateMode ??
+    rest.response_flow?.follow_gate_mode;
 
   const normalizedKeywords = Array.isArray(rest.keywords)
     ? [
@@ -795,7 +807,13 @@ function cleanAutomationPayload(payload = {}, user, { includeUserId = true } = {
       ? {
         response_flow:
           rest.response_flow && typeof rest.response_flow === 'object'
-            ? { ...rest.response_flow, follow_up: normalizeFollowupConfig(rest.response_flow.follow_up) }
+            ? {
+                ...rest.response_flow,
+                follow_up: normalizeFollowupConfig(rest.response_flow.follow_up),
+                ...(requestedFollowGateMode !== undefined
+                  ? { follow_gate_mode: normalizeFollowGateMode(requestedFollowGateMode) }
+                  : {}),
+              }
             : { nodes: [], opening_message_enabled: false, opening_message: '' },
       }
       : {}),
@@ -1039,6 +1057,15 @@ export async function updateAutomationForUser(user, automationId, payload) {
     cleanAutomationPayload(payload, user, { includeUserId: false }),
   );
 
+  // If caller updated top-level follow_gate_mode without resending response_flow, merge into existing response_flow
+  const partialFollowGateMode = payload?.follow_gate_mode ?? payload?.followGateMode;
+  if (partialFollowGateMode !== undefined && !cleanPayload.response_flow) {
+    cleanPayload.response_flow = {
+      ...(existing.response_flow && typeof existing.response_flow === 'object' ? existing.response_flow : {}),
+      follow_gate_mode: normalizeFollowGateMode(partialFollowGateMode),
+    };
+  }
+
   // Server-side keyword conflict guard (exclude self)
   const conflict = await findKeywordConflict(autoDMSupabase, {
     instagramAccountId: cleanPayload.instagram_account_id || existing.instagram_account_id,
@@ -1272,6 +1299,7 @@ function buildComposerAutomationPayload({ user, account, config, publication, so
     ...responseFlow,
     ...(variationsList.length > 0 ? { comment_reply_variations: variationsList } : {}),
     ...(config.autoLikeComment !== undefined ? { auto_like_comment: Boolean(config.autoLikeComment) } : {}),
+    follow_gate_mode: normalizeFollowGateMode(config.followGateMode ?? responseFlow.follow_gate_mode),
   };
 
   // If trigger filter is "all", use wildcard ["*"]
