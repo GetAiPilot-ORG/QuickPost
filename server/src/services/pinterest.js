@@ -216,7 +216,7 @@ export async function uploadImageToPinterest(imagePath, caption, tokens) {
     const form = new FormData();
     form.append('image', fs.createReadStream(imagePath));
 
-    const baseUrl = 'https://api.pinterest.com/v5';
+    const baseUrl = process.env.PINTEREST_API_BASE_URL || 'https://api.pinterest.com/v5';
     const uploadResponse = await axios.post(`${baseUrl}/media`, form, {
       headers: {
         'Authorization': `Bearer ${decryptedAccessToken}`,
