@@ -80,19 +80,6 @@ Composite indexes:
 - Click across platforms (Instagram, YouTube, etc.) and verify conversations and threads load correctly.
 - Test sending a manual reply and verify that the UI updates immediately.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 chadgpt:-
 My final recommendation: implement this in two stages, but treat Stage 1 as temporary. The permanent fix is a database-backed inbox.
 
@@ -125,7 +112,7 @@ user_id + platform + account_id + external_id
 ### 2. Ingest asynchronously
 
 - Meta messages arrive through webhooks.
-- Platforms without reliable message webhooks use incremental background synchronization every few minutes.
+- Platforms without reliable . webhooks use incremental background synchronization every few minutes.
 - Webhook handlers acknowledge quickly.
 - Workers handle normalization, profile enrichment and database upserts.
 - Never contact external platforms while loading the inbox.

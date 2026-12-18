@@ -20,29 +20,41 @@ export const isUsableAuthToken = (token) => {
   return trimmed !== 'null' && trimmed !== 'undefined' && trimmed.split('.').length === 3;
 };
 
-export function getTokenExp(token) {
+function decodeJwtPayload(token) {
+  if (!isUsableAuthToken(token)) return null;
+  const parts = token.trim().split('.');
+  const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
   try {
-    if (!isUsableAuthToken(token)) return 0;
-    const parts = token.split('.');
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = decodeURIComponent(
+    const jsonPayload = decodeURIComponent(
       atob(base64)
         .split('')
         .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
         .join('')
     );
-    const payload = JSON.parse(json);
-    return payload.exp ? Number(payload.exp) : 0;
+    return JSON.parse(jsonPayload);
   } catch {
     try {
-      const parts = token.split('.');
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
-      return payload.exp ? Number(payload.exp) : 0;
+      return JSON.parse(atob(base64));
     } catch {
-      return 0;
+      return null;
     }
   }
 }
+
+export function getTokenExp(token) {
+  const payload = decodeJwtPayload(token);
+  return payload?.exp ? Number(payload.exp) : 0;
+}
+
+const isTokenValid = (token, marginSeconds = 30) => {
+  const payload = decodeJwtPayload(token);
+  if (!payload) return false;
+  if (typeof payload.exp !== 'number') {
+    return true; // No expiration claim, consider usable
+  }
+  const now = Math.floor(Date.now() / 1000);
+  return payload.exp - now > marginSeconds;
+};
 
 // In-memory token cache to avoid hammering Supabase Auth on every HTTP request
 let cachedToken = null;
@@ -67,8 +79,7 @@ export function setCachedToken(token, expiresAt = null) {
 async function getOrRefreshValidToken() {
   const now = Math.floor(Date.now() / 1000);
 
-  // Return cached token if it has at least 60 seconds of valid life left
-  if (cachedToken && (cachedExpiresAt - now > 60)) {
+  if (cachedToken && cachedExpiresAt - now > 30 && isTokenValid(cachedToken, 30)) {
     const local = localStorage.getItem('quickpost_token');
     // Invalidate in-memory cache if localStorage was cleared or swapped out
     if (!local || local === cachedToken) {
@@ -76,59 +87,52 @@ async function getOrRefreshValidToken() {
     }
   }
 
-  try {
-    const { data: { session } } = await supabase.auth.getSession();
+  if (refreshPromise) {
+    return await refreshPromise;
+  }
 
-    if (!session) {
-      const localToken = localStorage.getItem('quickpost_token');
-      if (isUsableAuthToken(localToken)) {
-        const exp = getTokenExp(localToken);
-        if (!exp || exp - now > 30) {
-          setCachedToken(localToken, exp || (now + 300));
-          return localToken;
-        }
+  refreshPromise = (async () => {
+    try {
+      const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+
+      if (!sessionError && session?.access_token && isTokenValid(session.access_token, 30)) {
+        setCachedToken(session.access_token, session.expires_at);
+        return session.access_token;
+      }
+
+      // If session is expired or within margin, refresh it proactively
+      const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
+      if (!refreshError && refreshed?.session?.access_token && isTokenValid(refreshed.session.access_token, 10)) {
+        const token = refreshed.session.access_token;
+        setCachedToken(token, refreshed.session.expires_at);
+        return token;
+      }
+
+      const fallback = localStorage.getItem('quickpost_token');
+      if (isTokenValid(fallback, 10)) {
+        const exp = getTokenExp(fallback);
+        setCachedToken(fallback, exp || (Math.floor(Date.now() / 1000) + 60));
+        return fallback;
+      }
+
+      clearTokenCache();
+      return null;
+    } catch (err) {
+      console.warn('[apiClient] Error resolving session:', err);
+      const fallback = localStorage.getItem('quickpost_token');
+      if (isTokenValid(fallback, 10)) {
+        const exp = getTokenExp(fallback);
+        setCachedToken(fallback, exp || (Math.floor(Date.now() / 1000) + 60));
+        return fallback;
       }
       clearTokenCache();
       return null;
+    } finally {
+      refreshPromise = null;
     }
+  })();
 
-    const sessionExp = session.expires_at || getTokenExp(session.access_token);
-
-    // If token is expired or within 60 seconds of expiring, refresh proactively
-    if (sessionExp && (sessionExp - now < 60)) {
-      if (!refreshPromise) {
-        refreshPromise = supabase.auth.refreshSession().finally(() => {
-          refreshPromise = null;
-        });
-      }
-      const { data: refreshed, error: refreshError } = await refreshPromise;
-      if (!refreshError && refreshed?.session?.access_token) {
-        const token = refreshed.session.access_token;
-        const exp = refreshed.session.expires_at || getTokenExp(token) || (now + 3600);
-        setCachedToken(token, exp);
-        return token;
-      }
-    }
-
-    if (isUsableAuthToken(session.access_token)) {
-      setCachedToken(session.access_token, sessionExp || (now + 3600));
-      return session.access_token;
-    }
-  } catch (err) {
-    console.warn('[apiClient] Error resolving session:', err);
-  }
-
-  const fallback = localStorage.getItem('quickpost_token');
-  if (isUsableAuthToken(fallback)) {
-    const exp = getTokenExp(fallback);
-    if (!exp || exp - now > 30) {
-      setCachedToken(fallback, exp || (now + 60));
-      return fallback;
-    }
-  }
-
-  clearTokenCache();
-  return null;
+  return await refreshPromise;
 }
 
 // Request interceptor to add auth token dynamically from Supabase session
@@ -169,17 +173,24 @@ apiClient.interceptors.response.use(
 
       try {
         if (!refreshPromise) {
-          refreshPromise = supabase.auth.refreshSession().finally(() => {
-            refreshPromise = null;
-          });
+          refreshPromise = (async () => {
+            try {
+              const { data: refreshed, error: refreshErr } = await supabase.auth.refreshSession();
+              if (!refreshErr && refreshed?.session?.access_token && isTokenValid(refreshed.session.access_token, 10)) {
+                return refreshed.session.access_token;
+              }
+              return null;
+            } catch (err) {
+              return null;
+            } finally {
+              refreshPromise = null;
+            }
+          })();
         }
-        const { data: refreshed, error: refreshErr } = await refreshPromise;
 
-        if (!refreshErr && refreshed?.session?.access_token) {
-          const newToken = refreshed.session.access_token;
-          const exp = refreshed.session.expires_at || getTokenExp(newToken) || (Math.floor(Date.now() / 1000) + 3600);
-          setCachedToken(newToken, exp);
-
+        const newToken = await refreshPromise;
+        if (newToken) {
+          setCachedToken(newToken);
           originalRequest.headers.Authorization = `Bearer ${newToken}`;
           originalRequest._skipTokenInterceptor = true;
           return apiClient(originalRequest);
