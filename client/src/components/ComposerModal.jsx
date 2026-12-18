@@ -61,36 +61,10 @@ import {
   defaultComposerAutoDMConfig,
 } from "../features/autodm/AutoDMComposerPanel";
 import MobilePreview from "../pages/auto-dm/MobilePreview";
-
-const QUICK_SUGGESTIONS = [
-  "Building something special...",
-  "Insights from the week 📈",
-  "Consistency is the key 🗝️",
-  "Quick thoughts on this 💡",
-  "Milestone reached! 🎯",
-  "Behind the strategy 🧠",
-  "Leveling up... ⚡",
-  "Fresh perspective 🌿",
-  "Daily workflow 💻",
-  "The progress is real...",
-  "Deep dive into the workflow 🛠️",
-  "Strategy of the day 📊",
-  "Beyond the surface 🌊",
-  "Crafting the future ✨",
-  "Perspective matters 👁️",
-  "Systematic growth 📈",
-  "Efficiency unlocked 🔓",
-];
-
-const SUGGESTED_HASHTAGS = [
-  "#productivity",
-  "#marketing",
-  "#socialmedia",
-  "#growth",
-  "#creator",
-  "#digitalmarketing",
-  "#branding",
-];
+import {
+  extractMediaThumbnailForAi,
+  buildMediaSummaryForAi,
+} from "./composer/utils/mediaThumbnailForAi";
 
 const INSTAGRAM_POST_TYPE_PRESETS = {
   post: "ig-post-square",
@@ -1190,13 +1164,17 @@ function ComposerModal({
   const [scheduledAt, setScheduledAt] = useState("");
   const [postType, setPostType] = useState("post");
   const postTypeRef = useRef("post");
-  const [quickSuggestions, setQuickSuggestions] = useState(QUICK_SUGGESTIONS);
-  const [suggestedHashtags, setSuggestedHashtags] = useState(SUGGESTED_HASHTAGS);
+  const [quickSuggestions, setQuickSuggestions] = useState([]);
+  const [suggestedHashtags, setSuggestedHashtags] = useState([]);
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [isFetchingMoreIdeas, setIsFetchingMoreIdeas] = useState(false);
   const [isFetchingMoreHashtags, setIsFetchingMoreHashtags] = useState(false);
+  const [aiIdeasError, setAiIdeasError] = useState(null);
   const ideasScrollRef = useRef(null);
   const hashtagsScrollRef = useRef(null);
+  const aiRequestIdRef = useRef(0);
+  const aiThumbCacheRef = useRef({ key: null, dataUrl: null });
+  const lastAutoMediaSigRef = useRef("");
 
   const scrollContainer = (ref, direction) => {
     if (ref.current) {
@@ -2041,6 +2019,13 @@ function ComposerModal({
       setMediaFiles([]);
       setSelectedChannels([]);
       setPostToSocialpilot(false);
+      setPlatformData((prev) => ({ ...prev, instagram: { type: "post" } }));
+      setInstagramCover(null);
+      setQuickSuggestions([]);
+      setSuggestedHashtags([]);
+      setAiIdeasError(null);
+      lastAutoMediaSigRef.current = "";
+      aiThumbCacheRef.current = { key: null, dataUrl: null };
       setAutoDMConfig({
         ...defaultComposerAutoDMConfig,
         responseFlow: {
@@ -2081,77 +2066,124 @@ function ComposerModal({
     }
   };
 
-  const handleAiAssistantClick = async () => {
-    if (!caption || caption.trim() === '') {
-      setError("Please write some text in the caption field first for the AI to analyze.");
-      return;
+  const getCachedPrimaryMediaThumb = useCallback(async (files) => {
+    const first = Array.isArray(files) ? files[0] : null;
+    if (!first?.file) return null;
+    const cacheKey = `${first.id || ""}:${first.file.name || ""}:${first.file.size || 0}:${first.file.lastModified || 0}`;
+    if (aiThumbCacheRef.current.key === cacheKey) {
+      return aiThumbCacheRef.current.dataUrl;
     }
+    const dataUrl = await extractMediaThumbnailForAi(first);
+    aiThumbCacheRef.current = { key: cacheKey, dataUrl };
+    return dataUrl;
+  }, []);
 
-    setIsAiLoading(true);
-    setError(null);
-    try {
-      const response = await apiClient.post('/api/ai/suggest', { text: caption });
-      if (response.data) {
-        if (response.data.ideas && response.data.ideas.length > 0) {
-          setQuickSuggestions(response.data.ideas);
+  const requestAiSuggestions = useCallback(
+    async ({ type = "all", append = false } = {}) => {
+      const requestId = ++aiRequestIdRef.current;
+      if (type === "ideas") setIsFetchingMoreIdeas(true);
+      else if (type === "hashtags") setIsFetchingMoreHashtags(true);
+      else setIsAiLoading(true);
+      setAiIdeasError(null);
+
+      try {
+        const imageDataUrl = await getCachedPrimaryMediaThumb(mediaFiles);
+        const mediaSummary = buildMediaSummaryForAi(mediaFiles);
+        const response = await apiClient.post("/api/ai/suggest", {
+          text: caption,
+          type,
+          platforms: selectedChannels,
+          postType: effectivePostType,
+          imageDataUrl,
+          mediaSummary,
+          existingIdeas: append ? quickSuggestions : [],
+          existingHashtags: append ? suggestedHashtags : [],
+        });
+
+        if (requestId !== aiRequestIdRef.current) return;
+
+        const data = response.data || {};
+        if (Array.isArray(data.ideas) && data.ideas.length > 0) {
+          setQuickSuggestions((prev) => {
+            if (!append) return data.ideas;
+            const seen = new Set(prev.map((item) => item.toLowerCase()));
+            const additions = data.ideas.filter((item) => !seen.has(item.toLowerCase()));
+            return [...prev, ...additions];
+          });
+          if (append) {
+            setTimeout(() => scrollContainer(ideasScrollRef, "right"), 100);
+          }
         }
-        if (response.data.hashtags && response.data.hashtags.length > 0) {
-          setSuggestedHashtags(response.data.hashtags);
+        if (Array.isArray(data.hashtags) && data.hashtags.length > 0) {
+          setSuggestedHashtags((prev) => {
+            if (!append) return data.hashtags;
+            const seen = new Set(prev.map((item) => item.toLowerCase()));
+            const additions = data.hashtags.filter((item) => !seen.has(item.toLowerCase()));
+            return [...prev, ...additions];
+          });
+          if (append) {
+            setTimeout(() => scrollContainer(hashtagsScrollRef, "right"), 100);
+          }
         }
-        if (response.data.titles && response.data.titles.length > 0) {
-          // You could also use titles in another way, or just mix them with ideas
-          setQuickSuggestions(prev => [...response.data.titles, ...prev]);
+      } catch (err) {
+        if (requestId !== aiRequestIdRef.current) return;
+        console.error("AI Assistant error:", err);
+        setAiIdeasError(
+          err.response?.data?.error || "Failed to generate AI ideas. Please try again."
+        );
+      } finally {
+        if (requestId === aiRequestIdRef.current) {
+          setIsAiLoading(false);
+          setIsFetchingMoreIdeas(false);
+          setIsFetchingMoreHashtags(false);
         }
       }
-    } catch (err) {
-      console.error("AI Assistant error:", err);
-      setError(err.response?.data?.error || "Failed to fetch AI suggestions.");
-    } finally {
-      setIsAiLoading(false);
+    },
+    [
+      caption,
+      effectivePostType,
+      getCachedPrimaryMediaThumb,
+      mediaFiles,
+      quickSuggestions,
+      selectedChannels,
+      suggestedHashtags,
+    ]
+  );
+
+  // Auto-generate AI Quick Ideas & Hashtags when new media is uploaded
+  const mediaSignature = useMemo(
+    () =>
+      (mediaFiles || [])
+        .map((m) => `${m?.id || ""}:${m?.file?.name || ""}:${m?.file?.size || 0}`)
+        .join("|"),
+    [mediaFiles]
+  );
+
+  useEffect(() => {
+    if (!isOpen || effectivePostType === "story") return;
+    if (!mediaSignature) {
+      lastAutoMediaSigRef.current = "";
+      return;
     }
+    if (lastAutoMediaSigRef.current === mediaSignature) return;
+    lastAutoMediaSigRef.current = mediaSignature;
+
+    const timer = setTimeout(() => {
+      requestAiSuggestions({ type: "all", append: false });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [isOpen, effectivePostType, mediaSignature, requestAiSuggestions]);
+
+  const handleAiAssistantClick = () => {
+    requestAiSuggestions({ type: "all", append: false });
   };
 
-  const fetchMoreIdeas = async () => {
-    if (!caption || caption.trim() === '') {
-      setError("Please write some text in the caption field first.");
-      return;
-    }
-
-    setIsFetchingMoreIdeas(true);
-    try {
-      const response = await apiClient.post('/api/ai/suggest', { text: caption, type: 'ideas' });
-      if (response.data && response.data.ideas && response.data.ideas.length > 0) {
-        setQuickSuggestions(prev => [...prev, ...response.data.ideas]);
-        // scroll to the right to show the newly added ideas after a short delay
-        setTimeout(() => scrollContainer(ideasScrollRef, 'right'), 100);
-      }
-    } catch (err) {
-      console.error("AI Assistant error:", err);
-      setError(err.response?.data?.error || "Failed to fetch more ideas.");
-    } finally {
-      setIsFetchingMoreIdeas(false);
-    }
+  const fetchMoreIdeas = () => {
+    requestAiSuggestions({ type: "ideas", append: quickSuggestions.length > 0 });
   };
 
-  const fetchMoreHashtags = async () => {
-    if (!caption || caption.trim() === '') {
-      setError("Please write some text in the caption field first.");
-      return;
-    }
-
-    setIsFetchingMoreHashtags(true);
-    try {
-      const response = await apiClient.post('/api/ai/suggest', { text: caption, type: 'hashtags' });
-      if (response.data && response.data.hashtags && response.data.hashtags.length > 0) {
-        setSuggestedHashtags(prev => [...prev, ...response.data.hashtags]);
-        setTimeout(() => scrollContainer(hashtagsScrollRef, 'right'), 100);
-      }
-    } catch (err) {
-      console.error("AI Assistant error:", err);
-      setError(err.response?.data?.error || "Failed to fetch more hashtags.");
-    } finally {
-      setIsFetchingMoreHashtags(false);
-    }
+  const fetchMoreHashtags = () => {
+    requestAiSuggestions({ type: "hashtags", append: suggestedHashtags.length > 0 });
   };
 
   if (!isOpen) return null;
@@ -2656,13 +2688,27 @@ function ComposerModal({
                       <span><span style={{ display: 'block', fontSize: 13, fontWeight: 600 }}>Post on SocialPilot too</span><span style={{ display: 'block', fontSize: 12, color: '#64645f', marginTop: 3 }}>Share publicly in Trend Feed with all SocialPilot users{isScheduled ? ' at the scheduled time' : ''}.</span></span>
                     </label>
 
+                    {/* ── Media ── */}
+                    <Section
+                      label={`Media${mediaFiles.length > 0 ? ` (${mediaFiles.length}/10)` : ""}`}
+                      mb={20}
+                    >
+                      <MediaUploader
+                        mediaFiles={mediaFiles}
+                        setMediaFiles={setMediaFiles}
+                        onError={setError}
+                        isMobile={isMobile}
+                      />
+                    </Section>
+
                     {!isInstagramStoryOnly && (
                       <>
                         {/* Caption */}
                         <div style={{ position: "relative", marginBottom: 16 }}>
                           <textarea
                             value={caption}
-                            onFocus={() => {
+                            onFocus={(e) => {
+                              e.target.style.borderColor = "var(--ink)";
                               if (autoDMConfig.enabled && isOnlyInstagram && previewMode === "autodm") {
                                 setAutoDMPreviewTab("Post");
                               }
@@ -2686,9 +2732,6 @@ function ComposerModal({
                               outline: "none",
                               transition: "border-color 0.2s",
                             }}
-                            onFocus={(e) =>
-                              (e.target.style.borderColor = "var(--ink)")
-                            }
                             onBlur={(e) =>
                               (e.target.style.borderColor = "rgba(20,20,19,0.1)")
                             }
@@ -2748,18 +2791,83 @@ function ComposerModal({
 
                     {effectivePostType !== "story" && (
                       <>
-                        {/* Quick suggestions */}
+                        {/* AI Quick Ideas */}
                         <div style={{ marginTop: 10 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                            <RowLabel>Quick Ideas</RowLabel>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <RowLabel>Quick Ideas</RowLabel>
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3,
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: '#4f46e5',
+                                  background: 'rgba(79,70,229,0.08)',
+                                  padding: '2px 7px',
+                                  borderRadius: 999,
+                                }}
+                              >
+                                <Sparkles size={9} /> AI
+                              </span>
+                            </div>
                             <div style={{ display: 'flex', gap: 4 }}>
-                              <button type="button" onClick={() => scrollContainer(ideasScrollRef, 'left')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronLeft size={14} /></button>
-                              <button type="button" onClick={() => scrollContainer(ideasScrollRef, 'right')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronRight size={14} /></button>
-                              <button type="button" onClick={fetchMoreIdeas} disabled={isFetchingMoreIdeas} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                {isFetchingMoreIdeas ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
+                              {quickSuggestions.length > 0 && (
+                                <>
+                                  <button type="button" onClick={() => scrollContainer(ideasScrollRef, 'left')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronLeft size={14} /></button>
+                                  <button type="button" onClick={() => scrollContainer(ideasScrollRef, 'right')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronRight size={14} /></button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={fetchMoreIdeas}
+                                disabled={isFetchingMoreIdeas || isAiLoading}
+                                title={quickSuggestions.length > 0 ? "Generate more AI ideas" : "Generate AI ideas"}
+                                style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                              >
+                                {isFetchingMoreIdeas || isAiLoading ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
                               </button>
                             </div>
                           </div>
+
+                          {aiIdeasError && (
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                padding: "8px 12px",
+                                marginBottom: 6,
+                                borderRadius: 10,
+                                background: "#fef2f2",
+                                border: "1px solid #fecaca",
+                                fontSize: 12,
+                                color: "#b91c1c",
+                              }}
+                            >
+                              <span>{aiIdeasError}</span>
+                              <button
+                                type="button"
+                                onClick={handleAiAssistantClick}
+                                style={{
+                                  flexShrink: 0,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  color: "#991b1b",
+                                  background: "white",
+                                  border: "1px solid #fca5a5",
+                                  borderRadius: 6,
+                                  padding: "3px 8px",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                Retry
+                              </button>
+                            </div>
+                          )}
+
                           <div
                             ref={ideasScrollRef}
                             style={{
@@ -2767,52 +2875,119 @@ function ComposerModal({
                               gap: 6,
                               overflowX: "auto",
                               paddingBottom: 4,
+                              alignItems: "center",
                               scrollbarWidth: "none",
                             }}
                           >
-                            {quickSuggestions.map((s, i) => (
-                              <motion.button
-                                key={i}
+                            {(isAiLoading || (isFetchingMoreIdeas && quickSuggestions.length === 0)) ? (
+                              <>
+                                {[150, 185, 165].map((w, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="skeleton-shimmer"
+                                    style={{
+                                      flexShrink: 0,
+                                      width: w,
+                                      height: 32,
+                                      borderRadius: 20,
+                                    }}
+                                  />
+                                ))}
+                              </>
+                            ) : quickSuggestions.length === 0 ? (
+                              <button
                                 type="button"
-                                whileHover={{
-                                  scale: 1.03,
-                                  background: "var(--ink,#141413)",
-                                  color: "white",
-                                }}
-                                whileTap={{ scale: 0.97 }}
-                                onClick={() =>
-                                  setCaption(s)
-                                }
+                                onClick={handleAiAssistantClick}
                                 style={{
-                                  flexShrink: 0,
-                                  padding: "6px 14px",
-                                  background: "var(--canvas-lifted,#f5f5f4)",
-                                  border: "1px solid rgba(20,20,19,0.1)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  padding: "7px 14px",
+                                  background: "rgba(79,70,229,0.06)",
+                                  border: "1px dashed rgba(79,70,229,0.35)",
                                   borderRadius: 20,
-                                  fontSize: 13,
-                                  color: "var(--slate,#8a8a82)",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  color: "#4f46e5",
                                   cursor: "pointer",
-                                  whiteSpace: "nowrap",
                                   fontFamily: "inherit",
-                                  fontWeight: 500,
-                                  transition: "all 0.15s",
                                 }}
                               >
-                                {s}
-                              </motion.button>
-                            ))}
+                                <Sparkles size={12} />
+                                {mediaFiles.length > 0
+                                  ? "Generate AI ideas from your media"
+                                  : "Upload media or click to generate AI ideas"}
+                              </button>
+                            ) : (
+                              quickSuggestions.map((s, i) => (
+                                <motion.button
+                                  key={`${s}-${i}`}
+                                  type="button"
+                                  whileHover={{
+                                    scale: 1.03,
+                                    background: "var(--ink,#141413)",
+                                    color: "white",
+                                  }}
+                                  whileTap={{ scale: 0.97 }}
+                                  onClick={() => setCaption(s)}
+                                  style={{
+                                    flexShrink: 0,
+                                    padding: "6px 14px",
+                                    background: "var(--canvas-lifted,#f5f5f4)",
+                                    border: "1px solid rgba(20,20,19,0.1)",
+                                    borderRadius: 20,
+                                    fontSize: 13,
+                                    color: "var(--slate,#8a8a82)",
+                                    cursor: "pointer",
+                                    whiteSpace: "nowrap",
+                                    fontFamily: "inherit",
+                                    fontWeight: 500,
+                                    transition: "all 0.15s",
+                                  }}
+                                >
+                                  {s}
+                                </motion.button>
+                              ))
+                            )}
                           </div>
                         </div>
 
-                        {/* Hashtags */}
+                        {/* AI Hashtags */}
                         <div style={{ marginTop: 10 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                            <RowLabel>Hashtags</RowLabel>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <RowLabel>Hashtags</RowLabel>
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3,
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: '#4f46e5',
+                                  background: 'rgba(79,70,229,0.08)',
+                                  padding: '2px 7px',
+                                  borderRadius: 999,
+                                }}
+                              >
+                                <Sparkles size={9} /> AI
+                              </span>
+                            </div>
                             <div style={{ display: 'flex', gap: 4 }}>
-                              <button type="button" onClick={() => scrollContainer(hashtagsScrollRef, 'left')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronLeft size={14} /></button>
-                              <button type="button" onClick={() => scrollContainer(hashtagsScrollRef, 'right')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronRight size={14} /></button>
-                              <button type="button" onClick={fetchMoreHashtags} disabled={isFetchingMoreHashtags} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                {isFetchingMoreHashtags ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
+                              {suggestedHashtags.length > 0 && (
+                                <>
+                                  <button type="button" onClick={() => scrollContainer(hashtagsScrollRef, 'left')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronLeft size={14} /></button>
+                                  <button type="button" onClick={() => scrollContainer(hashtagsScrollRef, 'right')} style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer' }}><ChevronRight size={14} /></button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={fetchMoreHashtags}
+                                disabled={isFetchingMoreHashtags || isAiLoading}
+                                title={suggestedHashtags.length > 0 ? "Generate more AI hashtags" : "Generate AI hashtags"}
+                                style={{ padding: 4, borderRadius: 6, background: 'var(--canvas-lifted,#f5f5f4)', border: '1px solid rgba(20,20,19,0.1)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                              >
+                                {isFetchingMoreHashtags || isAiLoading ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
                               </button>
                             </div>
                           </div>
@@ -2837,6 +3012,7 @@ function ComposerModal({
                                 background: "transparent",
                                 outline: "none",
                                 width: 140,
+                                flexShrink: 0,
                               }}
                               onKeyDown={(e) => {
                                 if (e.key === "Enter") {
@@ -2851,65 +3027,70 @@ function ComposerModal({
                                 }
                               }}
                             />
-                            {suggestedHashtags.map((h, i) => (
+                            {(isAiLoading || (isFetchingMoreHashtags && suggestedHashtags.length === 0)) ? (
+                              [90, 110, 95].map((w, idx) => (
+                                <div
+                                  key={idx}
+                                  className="skeleton-shimmer"
+                                  style={{
+                                    flexShrink: 0,
+                                    width: w,
+                                    height: 30,
+                                    borderRadius: 20,
+                                  }}
+                                />
+                              ))
+                            ) : suggestedHashtags.length === 0 ? (
                               <button
-                                key={i}
-                                onClick={() =>
-                                  setCaption((p) => (p ? `${p} ${h}` : h))
-                                }
+                                type="button"
+                                onClick={fetchMoreHashtags}
                                 style={{
                                   flexShrink: 0,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
                                   fontSize: 12,
-                                  fontWeight: 700,
+                                  fontWeight: 600,
                                   color: "#4f46e5",
                                   background: "rgba(79,70,229,0.06)",
-                                  border: "none",
-                                  padding: "6px 14px",
+                                  border: "1px dashed rgba(79,70,229,0.3)",
+                                  padding: "6px 12px",
                                   borderRadius: 20,
                                   cursor: "pointer",
                                 }}
                               >
-                                {h}
+                                <Sparkles size={11} /> Generate AI tags
                               </button>
-                            ))}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCaption((p) =>
-                                  p ? `${p} #getaipilot` : "#getaipilot",
-                                )
-                              }
-                              className="btn-signal"
-                              style={{
-                                fontSize: 10,
-                                padding: "4px 10px",
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 4,
-                                flexShrink: 0,
-                              }}
-                            >
-                              #getaipilot <Sparkles size={9} />
-                            </button>
+                            ) : (
+                              suggestedHashtags.map((h, i) => (
+                                <button
+                                  key={`${h}-${i}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setCaption((p) => (p ? `${p} ${h}` : h))
+                                  }
+                                  style={{
+                                    flexShrink: 0,
+                                    fontSize: 12,
+                                    fontWeight: 700,
+                                    color: "#4f46e5",
+                                    background: "rgba(79,70,229,0.06)",
+                                    border: "none",
+                                    padding: "6px 14px",
+                                    borderRadius: 20,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  {h}
+                                </button>
+                              ))
+                            )}
                           </div>
                         </div>
                       </>
                     )}
                   </div>
                 )}
-
-                {/* ── Media ── */}
-                <Section
-                  label={`Media${mediaFiles.length > 0 ? ` (${mediaFiles.length}/10)` : ""}`}
-                  mb={20}
-                >
-                  <MediaUploader
-                    mediaFiles={mediaFiles}
-                    setMediaFiles={setMediaFiles}
-                    onError={setError}
-                    isMobile={isMobile}
-                  />
-                </Section>
 
                 {/* ── Smart Size ── */}
                 <Section
@@ -3271,6 +3452,7 @@ function ComposerModal({
                   instagramCover={instagramCover}
                   onInstagramCoverChange={setInstagramCover}
                   postType={effectivePostType}
+                  mediaFiles={mediaFiles}
                 />
 
                 {/* ✨ Instagram Auto DM ✨ */}

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import { ChevronDown, ChevronUp, Hash, Crop, ExternalLink, RefreshCw, Plus } from "lucide-react";
 import { PLATFORM_META } from "./composer/data/platforms.js";
 import ImageCropperModal from "./composer/components/ImageCropperModal";
+import InstagramOptionsPanel from "./composer/components/InstagramOptionsPanel";
 import { useAuth } from "../context/AuthContext";
 import apiClient from "../utils/apiClient";
 
@@ -16,49 +17,62 @@ function PlatformCustomization({
   instagramCover,
   onInstagramCoverChange,
   postType,
+  mediaFiles = [],
 }) {
   const { connectedAccounts } = useAuth();
   const [isCropOpen, setIsCropOpen] = useState(false);
-  const [isIgCropOpen, setIsIgCropOpen] = useState(false);
   const [pinterestBoards, setPinterestBoards] = useState([]);
   const [loadingBoards, setLoadingBoards] = useState(false);
   const [newBoardName, setNewBoardName] = useState("");
   const [isCreatingBoard, setIsCreatingBoard] = useState(false);
   const [showCreateBoardInput, setShowCreateBoardInput] = useState(false);
 
-  const thumbnailPreviewUrl = React.useMemo(() => {
-    if (!youtubeThumbnail) return "";
-    if (typeof youtubeThumbnail === "string") return youtubeThumbnail;
+  const [thumbnailPreviewUrl, setThumbnailPreviewUrl] = useState("");
+  const [igCoverPreviewUrl, setIgCoverPreviewUrl] = useState("");
+
+  useEffect(() => {
+    if (!youtubeThumbnail) {
+      setThumbnailPreviewUrl("");
+      return;
+    }
+    if (typeof youtubeThumbnail === "string") {
+      setThumbnailPreviewUrl(youtubeThumbnail);
+      return;
+    }
+    let created = "";
     try {
-      return URL.createObjectURL(youtubeThumbnail);
+      created = URL.createObjectURL(youtubeThumbnail);
+      setThumbnailPreviewUrl(created);
     } catch (e) {
       console.error("Failed to create object URL for thumbnail:", e);
-      return "";
+      setThumbnailPreviewUrl("");
     }
+    return () => {
+      if (created) URL.revokeObjectURL(created);
+    };
   }, [youtubeThumbnail]);
 
-  const igCoverPreviewUrl = React.useMemo(() => {
-    if (!instagramCover) return "";
-    if (typeof instagramCover === "string") return instagramCover;
+  useEffect(() => {
+    if (!instagramCover) {
+      setIgCoverPreviewUrl("");
+      return;
+    }
+    if (typeof instagramCover === "string") {
+      setIgCoverPreviewUrl(instagramCover);
+      return;
+    }
+    let created = "";
     try {
-      return URL.createObjectURL(instagramCover);
+      created = URL.createObjectURL(instagramCover);
+      setIgCoverPreviewUrl(created);
     } catch (e) {
       console.error("Failed to create object URL for Instagram cover:", e);
-      return "";
+      setIgCoverPreviewUrl("");
     }
-  }, [instagramCover]);
-
-  // Clean up object URLs when component unmounts
-  React.useEffect(() => {
     return () => {
-      if (thumbnailPreviewUrl && thumbnailPreviewUrl.startsWith("blob:")) {
-        URL.revokeObjectURL(thumbnailPreviewUrl);
-      }
-      if (igCoverPreviewUrl && igCoverPreviewUrl.startsWith("blob:")) {
-        URL.revokeObjectURL(igCoverPreviewUrl);
-      }
+      if (created) URL.revokeObjectURL(created);
     };
-  }, [thumbnailPreviewUrl, igCoverPreviewUrl]);
+  }, [instagramCover]);
 
   const lockedAspectRatio = React.useMemo(() => {
     const ytType = platformData.youtube?.type || "video";
@@ -76,6 +90,16 @@ function PlatformCustomization({
       [platform]: {
         ...platformData[platform],
         [field]: value,
+      },
+    });
+  }, [platformData, onPlatformDataChange]);
+
+  const handleBatchChange = useCallback((platform, patch) => {
+    onPlatformDataChange({
+      ...platformData,
+      [platform]: {
+        ...platformData[platform],
+        ...patch,
       },
     });
   }, [platformData, onPlatformDataChange]);
@@ -602,134 +626,18 @@ function PlatformCustomization({
 
         {/* Instagram Customization */}
         {hasPlatform("instagram") && (
-          <div className="platform-card">
-            <div className="flex items-center gap-2 mb-3">
-              <img src="/icons/ig-instagram-icon.svg" className="w-5 h-5" alt="Instagram" />
-              <h4 className="font-semibold text-gray-900">Instagram</h4>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-4 mb-4">
-              {[
-                ["post", "Feed Post"],
-                ["story", "Story"],
-                ["reel", "Reel"],
-              ].map(([value, label]) => (
-                <label key={value} className="flex items-center gap-2 cursor-pointer group">
-                  <input
-                    type="radio"
-                    name="ig-type"
-                    checked={(platformData.instagram?.type || "post") === value}
-                    onChange={() => handleChange("instagram", "type", value)}
-                    className="w-4 h-4 text-indigo-600 border-gray-300 focus:ring-indigo-500"
-                  />
-                  <span className="text-sm font-medium text-gray-700 group-hover:text-gray-900 transition-colors">
-                    {label}
-                  </span>
-                </label>
-              ))}
-            </div>
-
-            {(platformData.instagram?.type === "reel" || postType === "reel") && (
-              <div className="mb-4">
-                <div className="flex items-center justify-between gap-3 mb-2">
-                  <label className="block text-sm font-medium text-gray-700">
-                    Reel Cover Image
-                  </label>
-                  <span className="text-[11px] text-gray-400 font-medium">9:16 Vertical</span>
-                </div>
-
-                {instagramCover ? (
-                  <div className="relative w-full max-w-[220px] aspect-[9/16] rounded-xl overflow-hidden border border-black/10 group bg-black shadow-sm">
-                    <img
-                      src={igCoverPreviewUrl}
-                      alt="Reel Cover Preview"
-                      className="w-full h-full object-cover"
-                    />
-                    <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setIsIgCropOpen(true)}
-                        className="px-2.5 py-1.5 bg-white text-gray-900 text-xs font-bold rounded-lg hover:bg-gray-50 transition-colors shadow-lg flex items-center gap-1.5"
-                      >
-                        <Crop size={12} className="text-pink-600" />
-                        Crop
-                      </button>
-                      <label className="px-2.5 py-1.5 bg-white text-gray-900 text-xs font-bold rounded-lg hover:bg-gray-50 transition-colors shadow-lg cursor-pointer">
-                        Change
-                        <input
-                          type="file"
-                          className="hidden"
-                          accept="image/*"
-                          onChange={handleIgCoverChange}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => onInstagramCoverChange(null)}
-                        className="px-2.5 py-1.5 bg-red-600 text-white text-xs font-bold rounded-lg hover:bg-red-700 transition-colors shadow-lg"
-                      >
-                        Remove
-                      </button>
-                    </div>
-
-                    {isIgCropOpen && (
-                      <ImageCropperModal
-                        isOpen={isIgCropOpen}
-                        onClose={() => setIsIgCropOpen(false)}
-                        file={igCoverPreviewUrl}
-                        lockedAspectRatio="0.5625"
-                        onSave={(croppedFile) => {
-                          onInstagramCoverChange(croppedFile);
-                          setIsIgCropOpen(false);
-                        }}
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <label className="flex aspect-[9/16] w-full max-w-[220px] flex-col items-center justify-center rounded-xl border border-dashed border-black/20 bg-white hover:border-pink-500/50 hover:bg-pink-50/20 transition-all cursor-pointer group">
-                    <div className="flex flex-col items-center justify-center p-4 text-center">
-                      <div className="w-10 h-10 rounded-full bg-pink-50 text-pink-600 flex items-center justify-center mb-2 group-hover:scale-105 transition-transform">
-                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                        </svg>
-                      </div>
-                      <p className="text-[11px] font-bold text-gray-700 uppercase tracking-wider group-hover:text-pink-600">
-                        Set Reel Cover
-                      </p>
-                      <p className="text-[10px] text-gray-400 mt-1">
-                        PNG, JPG (Max 5MB)
-                      </p>
-                    </div>
-                    <input
-                      type="file"
-                      className="hidden"
-                      accept="image/*"
-                      onChange={handleIgCoverChange}
-                    />
-                  </label>
-                )}
-                <p className="text-[10px] text-gray-400 mt-2 leading-relaxed font-medium">
-                  <span className="text-pink-600 font-semibold">Tip:</span> Set a custom 9:16 cover so your Reel looks crisp and intentional on your profile grid and Reels tab.
-                </p>
-              </div>
-            )}
-
-            {(platformData.instagram?.type || postType || "post") !== "story" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  First Comment (for hashtags)
-                </label>
-                <textarea
-                  value={platformData.instagram?.firstComment || ""}
-                  onChange={(e) => handleChange("instagram", "firstComment", e.target.value)}
-                  placeholder="Add hashtags as a first comment to keep your caption clean..."
-                  className="w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-sm resize-none placeholder:text-gray-400 transition-all"
-                  rows={3}
-                  maxLength={2200}
-                />
-              </div>
-            )}
-          </div>
+          <InstagramOptionsPanel
+            selectedChannels={selectedChannels}
+            igData={platformData.instagram || {}}
+            postType={postType}
+            mediaFiles={mediaFiles}
+            instagramCover={instagramCover}
+            igCoverPreviewUrl={igCoverPreviewUrl}
+            onInstagramCoverChange={onInstagramCoverChange}
+            onHandleIgCoverChange={handleIgCoverChange}
+            onFieldChange={(field, value) => handleChange("instagram", field, value)}
+            onBatchChange={(patch) => handleBatchChange("instagram", patch)}
+          />
         )}
       </div>
     )}

@@ -22,26 +22,30 @@ export default function ImageCropperModal({ isOpen, onClose, file, onSave, defau
     }
   }, [lockedAspectRatio]);
 
-  // Create a temporary object URL for editing
-  const imageUrl = useMemo(() => {
-    if (!file) return "";
-    if (typeof file === "string") return file;
+  // Create and revoke object URL in the same effect (React 18 StrictMode safe)
+  const [imageUrl, setImageUrl] = useState("");
+
+  useEffect(() => {
+    if (!file) {
+      setImageUrl("");
+      return;
+    }
+    if (typeof file === "string") {
+      setImageUrl(file);
+      return;
+    }
+    let created = "";
     try {
-      return URL.createObjectURL(file);
+      created = URL.createObjectURL(file);
+      setImageUrl(created);
     } catch (e) {
       console.error("Failed to create object URL:", e);
-      return "";
+      setImageUrl("");
     }
-  }, [file]);
-
-  // Clean up object URL on unmount (only if created locally)
-  useEffect(() => {
     return () => {
-      if (imageUrl && imageUrl.startsWith("blob:") && typeof file !== "string") {
-        URL.revokeObjectURL(imageUrl);
-      }
+      if (created) URL.revokeObjectURL(created);
     };
-  }, []);
+  }, [file]);
 
   // Load image dimensions
   useEffect(() => {
