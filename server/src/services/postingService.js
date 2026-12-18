@@ -1,4 +1,8 @@
-import { publishToSocialpilot, resolveSocialProfile } from "./socialpilotPublishing.js";
+import {
+  attachInstagramMetadataToSocialpilotPost,
+  publishToSocialpilot,
+  resolveSocialProfile,
+} from "./socialpilotPublishing.js";
 import fs from 'fs';
 import { getTokensForUser } from './supabase.js';
 import { postToInstagram, postImageToInstagram, postCarouselToInstagram, postStoryToInstagram } from './instagram.js';
@@ -59,23 +63,27 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
 
     const results = { mediaUrl: primaryMediaUrl, mediaUrls: mediaUrls };
     let platformPromises = [];
-    // Always publish user upload to community feed / posts table
-    const socialProfile = resolveSocialProfile(channels, tokens);
-    const autoCover = coverImageUrl || (isVideo && typeof mediaUrls?.[0] === 'string' ? mediaUrls[0].replace(/\.[^/.]+$/, '.jpg') : null);
-    platformPromises.push(
-      publishToSocialpilot({
-        userId,
-        publicationKey: platData?.sourceJobId || platData?.source_job_id || broadcastId,
-        caption,
-        mediaUrls,
-        mediaType,
-        thumbnailUrl: autoCover,
-        channels,
-        targetUsername: socialProfile.targetUsername,
-        targetPlatform: socialProfile.targetPlatform,
-        targetAvatarUrl: socialProfile.avatarUrl,
-      }).then(result => ({ platform: 'socialpilot', result }))
-    );
+    // Publish to SocialPilot Trend Feed only when user opted in
+    const shouldPublishSocialpilot =
+      channels.includes('socialpilot') || platData?.socialpilot?.enabled === true;
+    if (shouldPublishSocialpilot) {
+      const socialProfile = resolveSocialProfile(channels, tokens);
+      const autoCover = coverImageUrl || (isVideo && typeof mediaUrls?.[0] === 'string' ? mediaUrls[0].replace(/\.[^/.]+$/, '.jpg') : null);
+      platformPromises.push(
+        publishToSocialpilot({
+          userId,
+          publicationKey: platData?.sourceJobId || platData?.source_job_id || broadcastId,
+          caption,
+          mediaUrls,
+          mediaType,
+          thumbnailUrl: autoCover,
+          channels,
+          targetUsername: socialProfile.targetUsername,
+          targetPlatform: socialProfile.targetPlatform,
+          targetAvatarUrl: socialProfile.avatarUrl,
+        }).then(result => ({ platform: 'socialpilot', result }))
+      );
+    }
 
 
     for (const account of resolveSocialPublishChannels('pinterest', channels, tokens.pinterestAccounts || [])) {
@@ -357,23 +365,46 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
       });
     const failedPlatforms = failedPlatformEntries.map((failure) => `${failure.platform}: ${failure.error}`);
 
+    const succeededPlatforms = Object.entries(results)
+      .filter(([platform, result]) =>
+        !['mediaUrl', 'mediaUrls', 'instagramAccounts'].includes(platform) &&
+        !(platform === 'instagram' && results.instagramAccounts) &&
+        !(platform === 'socialpilot' && !channels.includes('socialpilot')) &&
+        result?.success === true
+      );
+
     if (failedPlatforms.length > 0) {
-      await updateBroadcastResults(broadcastId, results, 'failed');
-      const requiresReconnect = failedPlatformEntries.some((failure) =>
-        (failure.platform === 'instagram' || failure.rawPlatform?.startsWith('instagram:')) && isInstagramAuthError(failure.rawError || failure.error)
-      );
-      const error = new Error(
-        `${requiresReconnect ? 'REAUTH_REQUIRED: ' : ''}Platform publishing failed - ${failedPlatforms.join(' | ')}`
-      );
-      if (requiresReconnect) {
-        error.code = 'REAUTH_REQUIRED';
-        error.statusCode = 401;
+      if (succeededPlatforms.length > 0) {
+        await updateBroadcastResults(broadcastId, results, 'partially_sent');
+      } else {
+        await updateBroadcastResults(broadcastId, results, 'failed');
+        const requiresReconnect = failedPlatformEntries.some((failure) =>
+          (failure.platform === 'instagram' || failure.rawPlatform?.startsWith('instagram:')) && isInstagramAuthError(failure.rawError || failure.error)
+        );
+        const error = new Error(
+          `${requiresReconnect ? 'REAUTH_REQUIRED: ' : ''}Platform publishing failed - ${failedPlatforms.join(' | ')}`
+        );
+        if (requiresReconnect) {
+          error.code = 'REAUTH_REQUIRED';
+          error.statusCode = 401;
+        }
+        throw error;
       }
-      throw error;
+    } else {
+      // Update DB with results
+      await updateBroadcastResults(broadcastId, results, 'sent');
     }
 
-    // Update DB with results
-    await updateBroadcastResults(broadcastId, results, 'sent');
+    if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
+      void attachInstagramMetadataToSocialpilotPost(
+        userId,
+        platData?.sourceJobId || platData?.source_job_id || broadcastId,
+        {
+          instagramMediaId: results.instagram.mediaId,
+          instagramUrl: results.instagram.url || results.instagram.permalink,
+        }
+      );
+    }
 
     if (platData?.autoDMConfig?.enabled && instagramPostType !== 'story' && results.instagram?.success) {
       try {

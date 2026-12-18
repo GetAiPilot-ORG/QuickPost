@@ -1,4 +1,8 @@
-import { publishToSocialpilot, resolveSocialProfile } from "../services/socialpilotPublishing.js";
+import {
+  attachInstagramMetadataToSocialpilotPost,
+  publishToSocialpilot,
+  resolveSocialProfile,
+} from "../services/socialpilotPublishing.js";
 import express from "express";
 import { upload, handleUploadError } from "../middleware/upload.js";
 import { getTokensForUser } from "../services/supabase.js";
@@ -634,27 +638,31 @@ async function processBroadcastJob({
     return { platform, result };
   };
 
-  // Always publish user upload to community feed / posts table
-  const socialProfile = resolveSocialProfile(channels, tokens);
-  platformPromises.push(
-    publishToSocialpilot({
-      userId,
-      publicationKey: jobId,
-      caption,
-      mediaUrls,
-      mediaType,
-      thumbnailUrl: finalThumbnailUrl,
-      channels,
-      targetUsername: socialProfile.targetUsername,
-      targetPlatform: socialProfile.targetPlatform,
-      targetAvatarUrl: socialProfile.avatarUrl,
-    }).then(result => {
-      if (channels.includes('socialpilot')) {
-        return onChannelComplete('socialpilot', result);
-      }
-      return { platform: 'socialpilot', result };
-    })
-  );
+  // Publish to SocialPilot Trend Feed only when user opted in
+  const shouldPublishSocialpilot =
+    channels.includes('socialpilot') || platData?.socialpilot?.enabled === true;
+  if (shouldPublishSocialpilot) {
+    const socialProfile = resolveSocialProfile(channels, tokens);
+    platformPromises.push(
+      publishToSocialpilot({
+        userId,
+        publicationKey: jobId,
+        caption,
+        mediaUrls,
+        mediaType,
+        thumbnailUrl: finalThumbnailUrl,
+        channels,
+        targetUsername: socialProfile.targetUsername,
+        targetPlatform: socialProfile.targetPlatform,
+        targetAvatarUrl: socialProfile.avatarUrl,
+      }).then(result => {
+        if (channels.includes('socialpilot')) {
+          return onChannelComplete('socialpilot', result);
+        }
+        return { platform: 'socialpilot', result };
+      })
+    );
+  }
 
   for (const account of resolveSocialPublishChannels("pinterest", channels, tokens.pinterestAccounts || [])) {
     const resolvedCaption = resolveMentions(platData?.pinterest?.title || caption, 'pinterest', account);
@@ -1091,11 +1099,20 @@ async function processBroadcastJob({
     setAggregateResult(results, provider);
   }
 
+  const userSelectedSuccessCount = platformResults.filter((pr) => {
+    if (pr.status !== "fulfilled") return false;
+    const { platform, result } = pr.value;
+    if (platform === 'socialpilot' && !channels.includes('socialpilot')) return false;
+    return result && result.success === true;
+  }).length;
   const hasPlatformFailures = failedPlatforms.length > 0;
 
   // ── Phase 4: Save to DB (85 → 95%) ────────────────────────────────────
   updateJob(jobId, { progress: 87, step: "Saving broadcast record…" });
   try {
+    const immediateBroadcastStatus = hasPlatformFailures
+      ? (userSelectedSuccessCount > 0 ? 'partially_sent' : 'failed')
+      : 'sent';
     const savedBroadcast = await saveBroadcast(userId, caption, filenames, results, mediaType, {
       ...platData,
       sourceJobId: jobId,
@@ -1105,7 +1122,13 @@ async function processBroadcastJob({
       autoDMConfig: canUseAutoDM && autoDMConfig?.enabled ? autoDMConfig : null,
       selected_aspect_ratio: selectedAspectRatio,
       selected_post_size_preset: selectedPostSizePreset
-    }, hasPlatformFailures ? 'failed' : 'sent');
+    }, immediateBroadcastStatus);
+    if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
+      void attachInstagramMetadataToSocialpilotPost(userId, jobId, {
+        instagramMediaId: results.instagram.mediaId,
+        instagramUrl: results.instagram.url || results.instagram.permalink,
+      });
+    }
     if (canUseAutoDM && autoDMConfig?.enabled && results.instagram?.success) {
       try {
         await createOrUpdateComposerAutomation({
@@ -1140,7 +1163,7 @@ async function processBroadcastJob({
   updateJob(jobId, { progress: 95, step: "Cleaning up…" });
   setTimeout(() => cleanupFiles(filePaths, thumbnailFile, instagramCoverFile), 10000);
 
-  const successCount = platformPromises.length - failedPlatforms.length;
+  const successCount = userSelectedSuccessCount;
   const anyFailed = hasPlatformFailures;
   const failedStr = failedPlatforms.map(f => {
     let pName = f.platform.split(':')[0];
@@ -1148,8 +1171,10 @@ async function processBroadcastJob({
     return `${pName}: ${f.error}`;
   }).join(" | ");
 
-  const finalStatus = anyFailed ? "failed" : "completed";
-  const finalStep = anyFailed ? "Some platforms failed." : "Broadcast complete!";
+  const finalStatus = anyFailed && successCount === 0 ? "failed" : "completed";
+  const finalStep = anyFailed
+    ? (successCount > 0 ? "Published with partial platform failures." : "Some platforms failed.")
+    : "Broadcast complete!";
   const finalError = anyFailed
     ? (successCount > 0
         ? `${successCount}/${platformPromises.length} posted. Failed — ${failedStr}`

@@ -20,6 +20,7 @@ import {
   Plus,
   Radio,
   Save,
+  Send,
   Trash2,
   Type,
   Video,
@@ -372,6 +373,7 @@ export default function AutomationEditorPage() {
   const [commentReplyText, setCommentReplyText] = useState('Sent it to your DM. Tap SETUP to continue.');
   const [autoLikeComment, setAutoLikeComment] = useState(true);
   const [requireFollow, setRequireFollow] = useState(false);
+  const [followGateMode, setFollowGateMode] = useState('comment_reply');
   const [fallbackCommentReply, setFallbackCommentReply] = useState('');
   const [scheduleType, setScheduleType] = useState('duration');
   const [durationDays, setDurationDays] = useState('7');
@@ -455,6 +457,7 @@ export default function AutomationEditorPage() {
         setCommentReplyText(spacePersonalization(cleanReply || 'Sent it to your DM. Tap SETUP to continue.'));
         setAutoLikeComment(Boolean(data.response_flow?.auto_like_comment ?? data.auto_like_comment ?? true));
         setRequireFollow(Boolean(data.require_follow));
+        setFollowGateMode((data.response_flow?.follow_gate_mode || data.follow_gate_mode) === 'dm' ? 'dm' : 'comment_reply');
         setFallbackCommentReply(spacePersonalization(data.fallback_comment_reply || ''));
         setScheduleType(data.schedule_type || 'manual');
         setStartsAt(toDateTimeLocalValue(data.starts_at));
@@ -574,6 +577,7 @@ export default function AutomationEditorPage() {
           ...responseFlow,
           opening_message: spacePersonalization(responseFlow.opening_message),
           auto_like_comment: autoLikeComment,
+          follow_gate_mode: followGateMode,
         },
         is_active: isActive,
         ...schedule.value,
@@ -858,37 +862,101 @@ export default function AutomationEditorPage() {
                       />
                    </div>
                    {requireFollow && (
-                      <div className="mt-4 pt-4 border-t border-gray-200/60">
-                          <Label className="text-sm font-semibold text-gray-800 block">Reply for people who don’t follow you</Label>
-                          <p className="text-[13px] text-gray-600 mt-1 mb-2">Shown publicly instead of sending the DM.</p>
-                          <div className="flex items-center justify-between gap-2 mb-2">
-                            <span className="text-xs text-gray-500 font-medium">Personalize:</span>
-                            <div className="flex items-center gap-1.5">
+                      <div className="mt-4 pt-4 border-t border-gray-200/60 space-y-4">
+                          <div>
+                            <Label className="text-sm font-semibold text-gray-800 block">
+                              Where should the follow message be sent?
+                            </Label>
+                            <p className="text-[12px] text-gray-600 mt-0.5 mb-2.5">
+                              Choose whether non-followers receive your follow prompt in DM or as a comment reply.
+                            </p>
+                            <div className="grid grid-cols-2 gap-2">
                               <button
                                 type="button"
-                                onClick={() => insertVariable('first_name', 'fallback')}
-                                className="px-2 py-0.5 rounded-md border border-black/10 bg-white hover:bg-orange-50 hover:border-orange-200 hover:text-orange-600 transition-colors text-xs text-gray-700 font-medium"
-                                title="Inserts user's first name"
+                                onClick={() => {
+                                  setFollowGateMode('comment_reply');
+                                  setActivePreviewTab('Comments');
+                                }}
+                                className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer ${
+                                  followGateMode === 'comment_reply'
+                                    ? 'border-primary bg-primary/5 text-primary shadow-xs ring-1 ring-primary/20'
+                                    : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                }`}
                               >
-                                First name
+                                <MessageCircle className="h-4 w-4 shrink-0" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold leading-tight">Comment Reply</p>
+                                  <p className="text-[11px] opacity-75 truncate mt-0.5">Public reply on comment</p>
+                                </div>
                               </button>
+
                               <button
                                 type="button"
-                                onClick={() => insertVariable('username', 'fallback')}
-                                className="px-2 py-0.5 rounded-md border border-black/10 bg-white hover:bg-orange-50 hover:border-orange-200 hover:text-orange-600 transition-colors text-xs text-gray-700 font-medium"
-                                title="Inserts user's @username mention"
+                                onClick={() => {
+                                  setFollowGateMode('dm');
+                                  setActivePreviewTab('DM');
+                                }}
+                                className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer ${
+                                  followGateMode === 'dm'
+                                    ? 'border-primary bg-primary/5 text-primary shadow-xs ring-1 ring-primary/20'
+                                    : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                                }`}
                               >
-                                Username
+                                <Send className="h-4 w-4 shrink-0" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold leading-tight">Direct Message (DM)</p>
+                                  <p className="text-[11px] opacity-75 truncate mt-0.5">After tapping Opening DM button</p>
+                                </div>
                               </button>
                             </div>
                           </div>
-                          <Textarea 
-                              ref={fallbackReplyInputRef}
-                              value={fallbackCommentReply}
-                              onChange={(e) => setFallbackCommentReply(e.target.value)}
-                              placeholder="Please follow our account to receive the link!"
-                              className="w-full text-sm resize-none rounded-xl border-gray-200 focus:ring-1 focus:ring-primary focus:border-primary min-h-[60px] p-3 bg-white"
-                          />
+
+                          <div>
+                            <Label className="text-sm font-semibold text-gray-800 block">
+                              {followGateMode === 'dm'
+                                ? 'DM message for people who don’t follow you'
+                                : 'Reply for people who don’t follow you'}
+                            </Label>
+                            <p className="text-[13px] text-gray-600 mt-1 mb-2">
+                              {followGateMode === 'dm'
+                                ? (responseFlow.opening_message_enabled
+                                    ? `Sent in DM after they tap “${responseFlow.opening_button || 'Send me the link'}” instead of sending the link.`
+                                    : 'Sent privately in their Instagram DM instead of sending the link.')
+                                : 'Shown publicly as a comment reply instead of sending the DM.'}
+                            </p>
+                            <div className="flex items-center justify-between gap-2 mb-2">
+                              <span className="text-xs text-gray-500 font-medium">Personalize:</span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => insertVariable('first_name', 'fallback')}
+                                  className="px-2 py-0.5 rounded-md border border-black/10 bg-white hover:bg-orange-50 hover:border-orange-200 hover:text-orange-600 transition-colors text-xs text-gray-700 font-medium"
+                                  title="Inserts user's first name"
+                                >
+                                  First name
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => insertVariable('username', 'fallback')}
+                                  className="px-2 py-0.5 rounded-md border border-black/10 bg-white hover:bg-orange-50 hover:border-orange-200 hover:text-orange-600 transition-colors text-xs text-gray-700 font-medium"
+                                  title="Inserts user's @username mention"
+                                >
+                                  Username
+                                </button>
+                              </div>
+                            </div>
+                            <Textarea 
+                                ref={fallbackReplyInputRef}
+                                value={fallbackCommentReply}
+                                onChange={(e) => setFallbackCommentReply(e.target.value)}
+                                placeholder={
+                                  followGateMode === 'dm'
+                                    ? 'Hey! Please follow our account first so I can send you the link!'
+                                    : 'Please follow our account to receive the link!'
+                                }
+                                className="w-full text-sm resize-none rounded-xl border-gray-200 focus:ring-1 focus:ring-primary focus:border-primary min-h-[60px] p-3 bg-white"
+                            />
+                          </div>
                       </div>
                    )}
                 </div>
@@ -999,6 +1067,7 @@ export default function AutomationEditorPage() {
                 commentReplyEnabled={commentReplyEnabled}
                 autoLikeComment={autoLikeComment}
                 requireFollow={requireFollow}
+                followGateMode={followGateMode}
                 fallbackCommentReply={fallbackCommentReply}
                 activeTab={activePreviewTab}
                 onTabChange={setActivePreviewTab}

@@ -34,6 +34,7 @@ interface AutomationRecord {
   comment_reply_text?: string | null;
   require_follow?: boolean;
   fallback_comment_reply?: string | null;
+  follow_gate_mode?: "comment_reply" | "dm" | null;
   response_flow: ResponseFlow | string;
   schedule_type?: "manual" | "duration" | "custom" | string;
   starts_at?: string | null;
@@ -85,6 +86,7 @@ interface ResponseFlow {
   opening_message_enabled?: boolean;
   opening_message?: string;
   opening_button?: string;
+  follow_gate_mode?: "comment_reply" | "dm";
   follow_up?: { enabled?: boolean; message?: string; delay_hours?: number };
 }
 
@@ -164,7 +166,7 @@ const fetchInstagramScopedUserProfile = async (
   try {
     const response = await fetch(url.toString());
     const json = await response.json().catch(() => ({}));
-    
+
     // TEMPORARY LOGGING FOR DEBUGGING
     logInfo("Graph API response for scoped profile", {
       requestId,
@@ -175,7 +177,7 @@ const fetchInstagramScopedUserProfile = async (
     if (!response.ok || json?.error) {
       throw new Error(
         json?.error?.message ||
-          `Instagram scoped profile failed (${response.status})`,
+        `Instagram scoped profile failed (${response.status})`,
       );
     }
     return json;
@@ -307,14 +309,14 @@ const renderMessageTemplate = (
 
 type MessageAction =
   | {
-      type: "text";
-      text: string;
-      quickReplies?: Array<{
-        content_type: "text";
-        title: string;
-        payload: string;
-      }>;
-    }
+    type: "text";
+    text: string;
+    quickReplies?: Array<{
+      content_type: "text";
+      title: string;
+      payload: string;
+    }>;
+  }
   | { type: "image"; imageUrl: string }
   | { type: "template"; elements: InstagramGenericTemplateElement[] }
   | { type: "delay"; seconds: number };
@@ -978,7 +980,7 @@ interface PendingAutomationSession {
 const automationSelectFields =
   "id,name,user_id,keywords,response_flow,trigger_type,media_id,instagram_account_id,comment_reply_enabled,comment_reply_text,schedule_type,starts_at,ends_at,expired_at,require_follow,fallback_comment_reply";
 const instagramAccountSelectFields =
-  "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,access_token_encrypted,token_expires_at,is_connected";
+  "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,access_token_encrypted,token_expires_at,token_status,is_connected";
 
 const isAutomationRunnableNow = (
   automation: Partial<AutomationRecord>,
@@ -1362,7 +1364,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
   let { data: accounts, error: accountError } = await supabase
     .from("instagram_accounts")
     .select(
-      "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,access_token_encrypted,token_expires_at,is_connected",
+      "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,access_token_encrypted,token_expires_at,token_status,is_connected",
     )
     .or(
       `instagram_user_id.eq.${payload.igId},webhook_instagram_user_id.eq.${payload.igId}`,
@@ -1460,7 +1462,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
           await supabase
             .from("instagram_accounts")
             .select(
-              "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,username,access_token_encrypted,token_expires_at,is_connected",
+              "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,username,access_token_encrypted,token_expires_at,token_status,is_connected",
             )
             .eq("id", mappedAccountIds[0])
             .limit(1);
@@ -1505,7 +1507,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
         await supabase
           .from("instagram_accounts")
           .select(
-            "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,username,access_token_encrypted,token_expires_at,is_connected",
+            "id,user_id,page_id,ig_id:instagram_user_id,webhook_ig_id:webhook_instagram_user_id,instagram_username,username,access_token_encrypted,token_expires_at,token_status,is_connected",
           )
           .eq("is_connected", true)
           .order("updated_at", { ascending: false });
@@ -1542,7 +1544,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
           },
         );
 
-        for (const account of fallbackAccounts ?? []) {
+        for (const account of (fallbackAccounts ?? []).filter((a: any) => isAccountTokenUsable(a))) {
           try {
             const tokenBundle = await decryptTokenBundle(
               account.access_token_encrypted,
@@ -1615,7 +1617,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
       return { status: "no_account" as const };
     }
   } else if (!(accounts[0] as any).webhook_ig_id) {
-    await supabase
+    void supabase
       .from("instagram_accounts")
       .update({
         webhook_instagram_user_id: payload.igId,
@@ -1631,17 +1633,26 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     return expiryMs !== null && expiryMs - nowMs <= TOKEN_USABLE_BUFFER_MS;
   });
 
-  for (const expiredAccount of expiredAccounts as InstagramAccountRecord[]) {
-    await markAccountDisconnected(
-      expiredAccount,
-      "Instagram token expired. Please reconnect Instagram.",
-      payload.requestId,
-    );
-  }
-
   let connectedAccounts = (accounts ?? []).filter(
     (a: any) => a.is_connected !== false && isAccountTokenUsable(a),
   );
+
+  if (expiredAccounts.length > 0) {
+    const disconnectPromise = Promise.all(
+      (expiredAccounts as InstagramAccountRecord[]).map((expiredAccount) =>
+        markAccountDisconnected(
+          expiredAccount,
+          "Instagram token expired. Please reconnect Instagram.",
+          payload.requestId,
+        ),
+      ),
+    );
+    if (connectedAccounts.length === 0) {
+      await disconnectPromise;
+    } else {
+      void disconnectPromise;
+    }
+  }
 
   if (
     connectedAccounts.some((a: any) => {
@@ -1674,31 +1685,50 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     };
   }
 
+  let preloadedAutomations: any[] | null = null;
+  let preloadedAutomationAccountIdsKey = "";
+
   if (payload.mediaId) {
-    const { data: mediaAutomations, error: mediaAutomationError } =
-      await supabase
+    const initialAccountIds = connectedAccounts.map((a: any) => a.id);
+    const [mediaAutomationRes, initialAutomationsRes] = await Promise.all([
+      supabase
         .from("automations")
         .select("instagram_account_id,starts_at,ends_at")
         .eq("is_active", true)
-        .eq("media_id", payload.mediaId);
+        .eq("media_id", payload.mediaId),
+      initialAccountIds.length > 0
+        ? supabase
+            .from("automations")
+            .select(automationSelectFields)
+            .in("instagram_account_id", initialAccountIds)
+            .eq("is_active", true)
+            .order("created_at", { ascending: true })
+            .order("id", { ascending: true })
+        : Promise.resolve({ data: [] as any[], error: null }),
+    ]);
 
-    if (mediaAutomationError) {
+    if (mediaAutomationRes.error) {
       throw new Error(
-        `Failed loading media automation account mapping: ${mediaAutomationError.message}`,
+        `Failed loading media automation account mapping: ${mediaAutomationRes.error.message}`,
       );
     }
+    if (initialAutomationsRes.error) {
+      throw new Error(`Failed loading automations: ${initialAutomationsRes.error.message}`);
+    }
 
-    await expireFinishedAutomations(
-      (mediaAutomations ?? []) as any,
+    preloadedAutomations = initialAutomationsRes.data ?? [];
+    preloadedAutomationAccountIdsKey = initialAccountIds.join(",");
+
+    const mediaAutomations = mediaAutomationRes.data ?? [];
+    void expireFinishedAutomations(
+      mediaAutomations as any,
       payload.requestId,
     );
 
-    const existingAccountIds = new Set(
-      connectedAccounts.map((account: any) => account.id),
-    );
+    const existingAccountIds = new Set(initialAccountIds);
     const mediaMappedAccountIds = Array.from(
       new Set(
-        (mediaAutomations ?? [])
+        mediaAutomations
           .filter((automation: any) => isAutomationRunnableNow(automation))
           .map((automation: any) => automation.instagram_account_id)
           .filter(Boolean),
@@ -1721,13 +1751,16 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
         );
       }
 
-      if ((mappedAccounts ?? []).length > 0) {
+      const usableMappedAccounts = (mappedAccounts ?? []).filter((account: any) =>
+        isAccountTokenUsable(account),
+      );
+      if (usableMappedAccounts.length > 0) {
         connectedAccounts = [
           ...connectedAccounts,
-          ...((mappedAccounts ?? []) as any[]),
+          ...(usableMappedAccounts as any[]),
         ];
 
-        await supabase
+        void supabase
           .from("instagram_accounts")
           .update({
             webhook_instagram_user_id: payload.igId,
@@ -1735,14 +1768,14 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
           })
           .in(
             "id",
-            (mappedAccounts ?? []).map((account: any) => account.id),
+            usableMappedAccounts.map((account: any) => account.id),
           );
 
         logInfo("Expanded webhook account scope via media automation mapping", {
           requestId: payload.requestId,
           webhookIgId: payload.igId,
           mediaId: payload.mediaId,
-          mappedAccountIds: (mappedAccounts ?? []).map(
+          mappedAccountIds: usableMappedAccounts.map(
             (account: any) => account.id,
           ),
         });
@@ -1753,11 +1786,15 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
   const expiredConnectedAccounts = connectedAccounts.filter(
     (account: any) => !isAccountTokenUsable(account),
   );
-  for (const expiredAccount of expiredConnectedAccounts as InstagramAccountRecord[]) {
-    await markAccountDisconnected(
-      expiredAccount,
-      "Instagram token expired. Please reconnect Instagram.",
-      payload.requestId,
+  if (expiredConnectedAccounts.length > 0) {
+    void Promise.all(
+      (expiredConnectedAccounts as InstagramAccountRecord[]).map((expiredAccount) =>
+        markAccountDisconnected(
+          expiredAccount,
+          "Instagram token expired. Please reconnect Instagram.",
+          payload.requestId,
+        ),
+      ),
     );
   }
   connectedAccounts = connectedAccounts.filter((account: any) =>
@@ -1810,7 +1847,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
             accountIds = [sessionAccount.id, ...accountIds];
             primaryAccount = sessionAccount as any;
 
-            await supabase
+            void supabase
               .from("instagram_accounts")
               .update({
                 webhook_instagram_user_id: payload.igId,
@@ -1824,19 +1861,23 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     }
   }
 
-  let { data: automations, error: automationError } = await supabase
-    .from("automations")
-    .select(automationSelectFields)
-    .in("instagram_account_id", accountIds)
-    .eq("is_active", true)
-    .order("created_at", { ascending: true })
-    .order("id", { ascending: true });
+  let automations = preloadedAutomations;
+  if (!automations || preloadedAutomationAccountIdsKey !== accountIds.join(",")) {
+    const { data: loadedAutomations, error: automationError } = await supabase
+      .from("automations")
+      .select(automationSelectFields)
+      .in("instagram_account_id", accountIds)
+      .eq("is_active", true)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true });
 
-  if (automationError) {
-    throw new Error(`Failed loading automations: ${automationError.message}`);
+    if (automationError) {
+      throw new Error(`Failed loading automations: ${automationError.message}`);
+    }
+    automations = loadedAutomations;
   }
 
-  await expireFinishedAutomations(
+  void expireFinishedAutomations(
     (automations ?? []) as any,
     payload.requestId,
   );
@@ -1860,28 +1901,28 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
   const triggerMatchedAutomations = continuationAutomation
     ? [continuationAutomation]
     : runnableAutomations.filter((a: any) => {
-        // 1. Basic Trigger Type Match
-        let typeMatch = a.trigger_type === payload.triggerType;
-        if (!typeMatch) {
-          if (
-            payload.triggerType === "comment" &&
-            a.trigger_type?.startsWith("comment_")
-          )
-            typeMatch = true;
-          if (payload.triggerType === "dm" && a.trigger_type === "dm_received")
-            typeMatch = true;
-        }
+      // 1. Basic Trigger Type Match
+      let typeMatch = a.trigger_type === payload.triggerType;
+      if (!typeMatch) {
+        if (
+          payload.triggerType === "comment" &&
+          a.trigger_type?.startsWith("comment_")
+        )
+          typeMatch = true;
+        if (payload.triggerType === "dm" && a.trigger_type === "dm_received")
+          typeMatch = true;
+      }
 
-        return typeMatch;
-      });
+      return typeMatch;
+    });
 
   let filteredAutomations = continuationAutomation
     ? [continuationAutomation]
     : triggerMatchedAutomations.filter((a: any) => {
-        const savedMediaId = a.media_id ? String(a.media_id) : "";
-        const incomingMediaId = payload.mediaId ? String(payload.mediaId) : "";
-        return !savedMediaId || savedMediaId === incomingMediaId;
-      });
+      const savedMediaId = a.media_id ? String(a.media_id) : "";
+      const incomingMediaId = payload.mediaId ? String(payload.mediaId) : "";
+      return !savedMediaId || savedMediaId === incomingMediaId;
+    });
 
   logInfo("Filtered automations for matching", {
     requestId: payload.requestId,
@@ -1897,12 +1938,38 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
   });
 
   // Get ALL matching automations (not just first) so multiple keyword automations fire simultaneously
-  const allMatched: AutomationRecord[] = continuationAutomation
+  const rawMatched: AutomationRecord[] = continuationAutomation
     ? [continuationAutomation]
     : getAllMatchingAutomations(
-        filteredAutomations as AutomationRecord[],
-        payload.messageText,
-      );
+      filteredAutomations as AutomationRecord[],
+      payload.messageText,
+    );
+
+  const accountById = new Map(
+    (connectedAccounts as any[]).map((acc: any) => [acc.id, acc]),
+  );
+  const allMatched: AutomationRecord[] =
+    rawMatched.length <= 1
+      ? rawMatched
+      : [...rawMatched].sort((a, b) => {
+          const accA = accountById.get(a.instagram_account_id);
+          const accB = accountById.get(b.instagram_account_id);
+          const statusA = String(accA?.token_status || "active").toLowerCase();
+          const statusB = String(accB?.token_status || "active").toLowerCase();
+          const activeA = statusA !== "disconnected" && statusA !== "expired" ? 1 : 0;
+          const activeB = statusB !== "disconnected" && statusB !== "expired" ? 1 : 0;
+          if (activeA !== activeB) return activeB - activeA;
+
+          const exactMediaA = a.media_id && payload.mediaId && String(a.media_id) === String(payload.mediaId) ? 1 : 0;
+          const exactMediaB = b.media_id && payload.mediaId && String(b.media_id) === String(payload.mediaId) ? 1 : 0;
+          if (exactMediaA !== exactMediaB) return exactMediaB - exactMediaA;
+
+          const specificKwA = (a.keywords || []).some((k) => String(k || "").trim() !== "*") ? 1 : 0;
+          const specificKwB = (b.keywords || []).some((k) => String(k || "").trim() !== "*") ? 1 : 0;
+          if (specificKwA !== specificKwB) return specificKwB - specificKwA;
+
+          return 0;
+        });
 
   // Primary matched automation (used for the main processing flow below)
   const matched = allMatched[0] ?? null;
@@ -1934,19 +2001,16 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
   }
 
 
-  const canReply = await checkRateLimit(payload.igId, payload.senderId);
-  if (!canReply) {
-    logInfo("Reply skipped by rate limit", {
+  if (payload.parentId && payload.triggerType === "comment") {
+    logInfo("Aborting automation: comment has parent_id (child reply)", {
       requestId: payload.requestId,
-      igId: payload.igId,
-      senderId: payload.senderId,
+      parentId: payload.parentId,
       automationId: matched.id,
     });
-    await supabase
-      .from("webhook_logs")
-      .update({ processed: true, processing_error: "rate_limited" })
-      .eq("dedupe_key", payload.dedupeKey);
-    return { status: "rate_limited" as const };
+    return {
+      status: "ignored_nested_reply",
+      sentCount: 0,
+    };
   }
 
   // Determine the account to use for sending
@@ -1954,6 +2018,9 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     (connectedAccounts.find(
       (account: any) => account.id === matched.instagram_account_id,
     ) as InstagramAccountRecord | undefined) ?? primaryAccount;
+
+  const ignoredResolvedComment = ignoredCommentReason(payload, connectedAccounts);
+  if (ignoredResolvedComment) return { status: ignoredResolvedComment, sentCount: 0 };
 
   // Get user_id for the selected account if needed
   let ownerUserId = (selectedAccount as any).user_id;
@@ -1985,34 +2052,105 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
   });
 
   const automationOwnerUserId = (matched as any).user_id || ownerUserId;
+  if (!automationOwnerUserId) {
+    throw new Error(
+      "Cannot enforce Auto-DM entitlements without an automation owner",
+    );
+  }
+
+  const flowConfig = normalizeFlow(matched);
+  const rawFollowGateMode = String(
+    flowConfig?.follow_gate_mode ||
+    matched.follow_gate_mode ||
+    "comment_reply",
+  )
+    .toLowerCase()
+    .trim();
+  const followGateMode: "comment_reply" | "dm" =
+    rawFollowGateMode === "dm" ? "dm" : "comment_reply";
+  const hasOpeningButtonStep = Boolean(
+    flowConfig?.opening_message_enabled &&
+    cleanText(flowConfig?.opening_message) &&
+    cleanText(flowConfig?.opening_button),
+  );
+  const commentNeedsScopedProfile =
+    payload.triggerType !== "comment" ||
+    !payload.senderUsername ||
+    (matched.require_follow === true && !(followGateMode === "dm" && hasOpeningButtonStep)) ||
+    /\{\{\s*(first_name|full_name)\s*\}\}/i.test(matched.comment_reply_text || "");
 
   let tokenBundle = await refreshAccountTokenIfNeeded(
     selectedAccount,
     payload.requestId,
   );
-  let senderProfile = await enrichSenderProfileFromContact(
-    selectedAccount.id,
+
+  // Fire Graph scoped profile lookup concurrently so it never delays comment reply unless strictly required
+  const scopedProfilePromise = fetchInstagramScopedUserProfile(
     payload.senderId,
-    getSenderProfile(payload),
+    tokenBundle.pageAccessToken,
+    payload.requestId,
   );
-  senderProfile = mergeSenderProfile(
-    senderProfile,
-    await fetchInstagramScopedUserProfile(
+  let scopedProfileAwaited = false;
+  let resolvedScopedGraphProfile: InstagramScopedUserProfile | null = null;
+  const resolveScopedGraphProfile = async () => {
+    if (!scopedProfileAwaited) {
+      resolvedScopedGraphProfile = await scopedProfilePromise;
+      scopedProfileAwaited = true;
+    }
+    return resolvedScopedGraphProfile;
+  };
+
+  const [
+    canReply,
+    claimed,
+    contactEnrichedProfile,
+    deliveryPlan,
+    knownContactRes,
+    earlyScopedGraphProfile,
+  ] = await Promise.all([
+    checkRateLimit(payload.igId, payload.senderId),
+    payload.triggerType === "comment"
+      ? claimCommentDelivery(supabase, payload.eventId!, selectedAccount.id, matched.id)
+      : Promise.resolve(true),
+    enrichSenderProfileFromContact(
+      selectedAccount.id,
       payload.senderId,
-      tokenBundle.pageAccessToken,
-      payload.requestId,
+      getSenderProfile(payload),
     ),
+    resolveDeliveryPlan(automationOwnerUserId),
+    supabase
+      .from("contacts")
+      .select("id")
+      .eq("user_id", automationOwnerUserId)
+      .eq("instagram_account_id", selectedAccount.id)
+      .eq("instagram_user_id", payload.senderId)
+      .maybeSingle(),
+    commentNeedsScopedProfile ? resolveScopedGraphProfile() : Promise.resolve(null),
+  ]);
+
+  if (!claimed) {
+    return { status: "ignored_duplicate_comment", sentCount: 0 };
+  }
+
+  if (!canReply) {
+    logInfo("Reply skipped by rate limit", {
+      requestId: payload.requestId,
+      igId: payload.igId,
+      senderId: payload.senderId,
+      automationId: matched.id,
+    });
+    await supabase
+      .from("webhook_logs")
+      .update({ processed: true, processing_error: "rate_limited" })
+      .eq("dedupe_key", payload.dedupeKey);
+    return { status: "rate_limited" as const };
+  }
+
+  let senderProfile = mergeSenderProfile(
+    contactEnrichedProfile,
+    earlyScopedGraphProfile,
   );
 
-  // Self-action loop prevention: check resolved sender username against account username
-  const resolvedSenderUsername = (
-    senderProfile?.username ||
-    payload.senderUsername ||
-    ""
-  )
-    .toLowerCase()
-    .trim()
-    .replace(/^@/, "");
   const accountUsername = (
     selectedAccount.instagram_username ||
     (selectedAccount as any).username ||
@@ -2022,24 +2160,36 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     .trim()
     .replace(/^@/, "");
 
-  const isSelfAction =
-    Boolean(payload.externalPayload?.value?.from?.self_ig_scoped_id) ||
-    Boolean(
-      payload.senderId &&
+  const isProfileSelfAction = (profile: SenderProfile) => {
+    const resolvedUsername = (
+      profile?.username ||
+      payload.senderUsername ||
+      ""
+    )
+      .toLowerCase()
+      .trim()
+      .replace(/^@/, "");
+
+    return (
+      Boolean(payload.externalPayload?.value?.from?.self_ig_scoped_id) ||
+      Boolean(
+        payload.senderId &&
         (payload.senderId === selectedAccount.ig_id ||
           payload.senderId === selectedAccount.webhook_ig_id ||
           payload.senderId === selectedAccount.page_id)
-    ) ||
-    Boolean(
-      resolvedSenderUsername &&
+      ) ||
+      Boolean(
+        resolvedUsername &&
         accountUsername &&
-        resolvedSenderUsername === accountUsername
+        resolvedUsername === accountUsername
+      )
     );
+  };
 
-  if (isSelfAction) {
+  if (isProfileSelfAction(senderProfile)) {
     logInfo("Aborting automation: resolved sender matches account (self-action)", {
       requestId: payload.requestId,
-      senderUsername: resolvedSenderUsername,
+      senderUsername: senderProfile?.username || payload.senderUsername || "",
       accountUsername,
       automationId: matched.id,
     });
@@ -2049,46 +2199,124 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     };
   }
 
-  if (payload.parentId && payload.triggerType === "comment") {
-    logInfo("Aborting automation: comment has parent_id (child reply)", {
-      requestId: payload.requestId,
-      parentId: payload.parentId,
-      automationId: matched.id,
-    });
-    return {
-      status: "ignored_nested_reply",
-      sentCount: 0,
-    };
-  }
-
-  const ignoredResolvedComment = ignoredCommentReason(payload, connectedAccounts);
-  if (ignoredResolvedComment) return { status: ignoredResolvedComment, sentCount: 0 };
-  if (payload.triggerType === "comment") {
-    const claimed = await claimCommentDelivery(supabase, payload.eventId!, selectedAccount.id, matched.id);
-    if (!claimed) return { status: "ignored_duplicate_comment", sentCount: 0 };
-  }
-
-  if (
+  // In DM follow-gate mode with an Opening DM button, let the Opening DM go out on comment
+  // and enforce the follow check once the user taps "Send me the link" (continuationSession).
+  const shouldEvaluateFollowGateNow =
     matched.require_follow === true &&
-    payload.triggerType === "comment" &&
-    senderProfile.isFollowingYou !== true
-  ) {
-    const fallbackText =
+    senderProfile.isFollowingYou !== true &&
+    (followGateMode === "dm" && hasOpeningButtonStep
+      ? Boolean(continuationSession)
+      : payload.triggerType === "comment");
+
+  if (shouldEvaluateFollowGateNow) {
+    const rawFallbackText =
       (matched.fallback_comment_reply || "").trim() ||
-      "Please follow us to receive the automated message!";
+      (followGateMode === "dm"
+        ? "Please follow our account first so we can send you the link!"
+        : "Please follow us to receive the automated message!");
+
+    const fallbackText =
+      renderMessageTemplate(
+        stripBrandingWatermark(rawFallbackText),
+        senderProfile,
+      ).trim() || rawFallbackText;
+
     logInfo("Follow gate triggered", {
       requestId: payload.requestId,
       automationId: matched.id,
       senderId: payload.senderId,
+      followGateMode,
+      viaContinuation: Boolean(continuationSession),
     });
 
-    if (payload.eventId) {
-      await sendInstagramCommentReply(
-        payload.eventId,
-        fallbackText,
-        tokenBundle.pageAccessToken,
-        payload.requestId,
-      );
+    const canSendPrompt = followGateMode === "dm"
+      ? Boolean(continuationSession ? payload.senderId : payload.eventId)
+      : Boolean(payload.eventId);
+
+    if (canSendPrompt) {
+      const retryPayload = cleanText(flowConfig?.opening_button) || "setup";
+      const followGateTemplateElements: InstagramGenericTemplateElement[] = [
+        {
+          title: fallbackText,
+          buttons: [
+            {
+              type: "postback",
+              title: "I've Followed",
+              payload: retryPayload,
+            },
+          ],
+        },
+      ];
+
+      const sendFollowGatePrompt = async (tokens: { pageAccessToken: string }) => {
+        if (followGateMode === "dm") {
+          if (continuationSession) {
+            const tplResult = await sendInstagramGenericTemplate(
+              webhookIgIdForSend,
+              payload.senderId,
+              followGateTemplateElements,
+              tokens.pageAccessToken,
+              payload.requestId,
+            );
+            if (!tplResult.ok && !isTokenExpiredError(tplResult.error)) {
+              return await sendInstagramTextPayload(
+                webhookIgIdForSend,
+                payload.senderId,
+                fallbackText,
+                tokens.pageAccessToken,
+                payload.requestId,
+              );
+            }
+            return tplResult;
+          }
+          return await sendInstagramPrivateReplyPayload(
+            webhookIgIdForSend,
+            payload.eventId!,
+            fallbackText,
+            tokens.pageAccessToken,
+            payload.requestId,
+          );
+        }
+        return await sendInstagramCommentReply(
+          payload.eventId!,
+          fallbackText,
+          tokens.pageAccessToken,
+          payload.requestId,
+        );
+      };
+
+      let gateResult = await sendFollowGatePrompt(tokenBundle);
+      if (!gateResult.ok && isTokenExpiredError(gateResult.error)) {
+        try {
+          tokenBundle = await refreshAccountTokenIfNeeded(
+            {
+              ...primaryAccount,
+              token_expires_at: new Date(0).toISOString(),
+            },
+            payload.requestId,
+          );
+          gateResult = await sendFollowGatePrompt(tokenBundle);
+        } catch (refreshErr) {
+          logError("Follow gate token refresh retry failed", {
+            requestId: payload.requestId,
+            automationId: matched.id,
+            followGateMode,
+            error:
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : String(refreshErr),
+          });
+        }
+      }
+
+      if (!gateResult.ok) {
+        logError("Follow gate prompt delivery failed", {
+          requestId: payload.requestId,
+          automationId: matched.id,
+          followGateMode,
+          error: gateResult.error,
+        });
+      }
     }
 
     await supabase
@@ -2098,21 +2326,6 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     return { status: "follow_gate_blocked" as const };
   }
 
-  let responseActions = continuationSession
-    ? buildResponseActions(
-        matched,
-        senderProfile,
-        continuationSession.next_node_index,
-        false,
-      )
-    : payload.triggerType === "comment"
-      ? getCommentPrivateReplyActions(
-          buildResponseActions(matched, senderProfile),
-        )
-      : buildResponseActions(matched, senderProfile);
-  const deliveryPlan = automationOwnerUserId
-    ? await resolveDeliveryPlan(automationOwnerUserId)
-    : { id: "free", replyLimit: 50 };
   const isWaitingForUserReply = (actions: MessageAction[]): boolean => {
     for (const action of actions) {
       if (action.type === "template") {
@@ -2128,11 +2341,27 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     return false;
   };
 
-  responseActions = applyDeliveryBranding(
-    responseActions,
-    deliveryPlan.id === "free" && !isWaitingForUserReply(responseActions),
-  );
-  const primaryReplyText = getFirstMessageText(responseActions);
+  const buildPreparedActions = (profile: SenderProfile) => {
+    const rawActions = continuationSession
+      ? buildResponseActions(
+        matched,
+        profile,
+        continuationSession.next_node_index,
+        false,
+      )
+      : payload.triggerType === "comment"
+        ? getCommentPrivateReplyActions(
+          buildResponseActions(matched, profile),
+        )
+        : buildResponseActions(matched, profile);
+
+    return applyDeliveryBranding(
+      rawActions,
+      deliveryPlan.id === "free" && !isWaitingForUserReply(rawActions),
+    );
+  };
+
+  let responseActions = buildPreparedActions(senderProfile);
   if (responseActions.length === 0) {
     logInfo(
       "No sendable response found in automation response_flow, skipping",
@@ -2148,26 +2377,13 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     return { status: "no_reply_text" as const };
   }
 
-  if (!automationOwnerUserId) {
-    throw new Error(
-      "Cannot enforce Auto-DM entitlements without an automation owner",
-    );
-  }
-
   if (deliveryPlan.id === "free") {
-    const { data: knownContact, error: knownContactError } = await supabase
-      .from("contacts")
-      .select("id")
-      .eq("user_id", automationOwnerUserId)
-      .eq("instagram_account_id", selectedAccount.id)
-      .eq("instagram_user_id", payload.senderId)
-      .maybeSingle();
-    if (knownContactError) {
+    if (knownContactRes.error) {
       throw new Error(
-        `Unable to verify contact entitlement: ${knownContactError.message}`,
+        `Unable to verify contact entitlement: ${knownContactRes.error.message}`,
       );
     }
-    if (!knownContact) {
+    if (!knownContactRes.data) {
       const { count, error: contactCountError } = await supabase
         .from("contacts")
         .select("id", { count: "exact", head: true })
@@ -2205,160 +2421,161 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     return { status: "plan_limit_reached" as const };
   }
 
-  // ── STEP 1: Contact save PEHLE karo (DM send se independent) ─────────────
-  // CRITICAL FIX: Contact save send ke BAAD tha. Agar send fail ho toh contact
-  // kabhi nahi banta tha. Ab pehle save karo, chahe send fail ho ya na ho.
-  let contactId: string | null = null;
+  const startContactSave = (profileForContact: SenderProfile): Promise<string | null> =>
+    (async () => {
+      let resolvedContactId: string | null = null;
 
-  if (automationOwnerUserId) {
-    try {
-      const username = senderProfile.username || `user_${payload.senderId}`;
-      const contactProfileFields = {
-        full_name:
-          senderProfile.fullName && senderProfile.fullName !== "there"
-            ? senderProfile.fullName
-            : undefined,
-        profile_picture_url: senderProfile.profilePictureUrl || undefined,
-        follower_count:
-          typeof senderProfile.followerCount === "number"
-            ? senderProfile.followerCount
-            : undefined,
-        is_following_you:
-          typeof senderProfile.isFollowingYou === "boolean"
-            ? senderProfile.isFollowingYou
-            : undefined,
-        you_are_following:
-          typeof senderProfile.youAreFollowing === "boolean"
-            ? senderProfile.youAreFollowing
-            : undefined,
-      };
+      if (automationOwnerUserId) {
+        try {
+          const username = profileForContact.username || `user_${payload.senderId}`;
+          const contactProfileFields = {
+            full_name:
+              profileForContact.fullName && profileForContact.fullName !== "there"
+                ? profileForContact.fullName
+                : undefined,
+            profile_picture_url: profileForContact.profilePictureUrl || undefined,
+            follower_count:
+              typeof profileForContact.followerCount === "number"
+                ? profileForContact.followerCount
+                : undefined,
+            is_following_you:
+              typeof profileForContact.isFollowingYou === "boolean"
+                ? profileForContact.isFollowingYou
+                : undefined,
+            you_are_following:
+              typeof profileForContact.youAreFollowing === "boolean"
+                ? profileForContact.youAreFollowing
+                : undefined,
+          };
 
-      logInfo("Saving contact (pre-send)", {
-        requestId: payload.requestId,
-        senderId: payload.senderId,
-        username,
-        accountId: selectedAccount.id,
-        ownerUserId: automationOwnerUserId,
-        triggerType: payload.triggerType,
-      });
-
-      const { data: existingContact } = await supabase
-        .from("contacts")
-        .select("id, username, total_messages_sent, total_messages_received")
-        .eq("instagram_account_id", selectedAccount.id)
-        .eq("instagram_user_id", payload.senderId)
-        .maybeSingle();
-
-      if (!existingContact) {
-        const { data: newContact, error: insertError } = await supabase
-          .from("contacts")
-          .insert({
-            user_id: automationOwnerUserId,
-            instagram_account_id: selectedAccount.id,
-            instagram_user_id: payload.senderId,
-            username,
-            ...contactProfileFields,
-            first_interaction_at: new Date().toISOString(),
-            last_interaction_at: new Date().toISOString(),
-            total_messages_sent: 0,
-            total_messages_received: 1,
-          })
-          .select("id")
-          .single();
-
-        if (insertError) {
-          logError("Contact insert failed", {
+          logInfo("Saving contact (pre-send)", {
             requestId: payload.requestId,
-            error: insertError.message,
-            code: insertError.code,
+            senderId: payload.senderId,
+            username,
+            accountId: selectedAccount.id,
+            ownerUserId: automationOwnerUserId,
+            triggerType: payload.triggerType,
+          });
+
+          const { data: existingContact } = await supabase
+            .from("contacts")
+            .select("id, username, total_messages_sent, total_messages_received")
+            .eq("instagram_account_id", selectedAccount.id)
+            .eq("instagram_user_id", payload.senderId)
+            .maybeSingle();
+
+          if (!existingContact) {
+            const { data: newContact, error: insertError } = await supabase
+              .from("contacts")
+              .insert({
+                user_id: automationOwnerUserId,
+                instagram_account_id: selectedAccount.id,
+                instagram_user_id: payload.senderId,
+                username,
+                ...contactProfileFields,
+                first_interaction_at: new Date().toISOString(),
+                last_interaction_at: new Date().toISOString(),
+                total_messages_sent: 0,
+                total_messages_received: 1,
+              })
+              .select("id")
+              .single();
+
+            if (insertError) {
+              logError("Contact insert failed", {
+                requestId: payload.requestId,
+                error: insertError.message,
+                code: insertError.code,
+                senderId: payload.senderId,
+                accountId: selectedAccount.id,
+                ownerUserId: automationOwnerUserId,
+              });
+            } else {
+              resolvedContactId = newContact.id;
+              syncSocialContactToEcosystemSoon({
+                supabase,
+                contactId: resolvedContactId,
+                userId: automationOwnerUserId,
+                instagramAccountId: selectedAccount.id,
+                instagramUserId: payload.senderId,
+                username,
+                fullName: contactProfileFields.full_name,
+                profilePictureUrl: contactProfileFields.profile_picture_url,
+                requestId: payload.requestId,
+              });
+              logInfo("New contact created", {
+                requestId: payload.requestId,
+                contactId: resolvedContactId,
+                username,
+              });
+            }
+          } else {
+            resolvedContactId = existingContact.id;
+            const updatedUsername =
+              username !== `user_${payload.senderId}`
+                ? username
+                : existingContact.username;
+
+            const { error: updateError } = await supabase
+              .from("contacts")
+              .update({
+                username: updatedUsername,
+                ...contactProfileFields,
+                last_interaction_at: new Date().toISOString(),
+                total_messages_received:
+                  (existingContact.total_messages_received ?? 0) + 1,
+                updated_at: new Date().toISOString(),
+              })
+              .eq("id", resolvedContactId);
+
+            if (updateError) {
+              logError("Contact update failed", {
+                requestId: payload.requestId,
+                error: updateError.message,
+                code: updateError.code,
+              });
+            } else {
+              syncSocialContactToEcosystemSoon({
+                supabase,
+                contactId: resolvedContactId,
+                userId: automationOwnerUserId,
+                instagramAccountId: selectedAccount.id,
+                instagramUserId: payload.senderId,
+                username: updatedUsername,
+                fullName: contactProfileFields.full_name,
+                profilePictureUrl: contactProfileFields.profile_picture_url,
+                requestId: payload.requestId,
+              });
+              logInfo("Existing contact updated", {
+                requestId: payload.requestId,
+                contactId: resolvedContactId,
+              });
+            }
+          }
+        } catch (contactError) {
+          logError("Failed to save contact (pre-send)", {
+            requestId: payload.requestId,
+            igId: payload.igId,
             senderId: payload.senderId,
             accountId: selectedAccount.id,
             ownerUserId: automationOwnerUserId,
-          });
-        } else {
-          contactId = newContact.id;
-          syncSocialContactToEcosystemSoon({
-            supabase,
-            contactId,
-            userId: automationOwnerUserId,
-            instagramAccountId: selectedAccount.id,
-            instagramUserId: payload.senderId,
-            username,
-            fullName: contactProfileFields.full_name,
-            profilePictureUrl: contactProfileFields.profile_picture_url,
-            requestId: payload.requestId,
-          });
-          logInfo("New contact created", {
-            requestId: payload.requestId,
-            contactId,
-            username,
+            error:
+              contactError instanceof Error
+                ? contactError.message
+                : String(contactError),
+            stack: contactError instanceof Error ? contactError.stack : undefined,
           });
         }
       } else {
-        contactId = existingContact.id;
-        const updatedUsername =
-          username !== `user_${payload.senderId}`
-            ? username
-            : existingContact.username;
-
-        const { error: updateError } = await supabase
-          .from("contacts")
-          .update({
-            username: updatedUsername,
-            ...contactProfileFields,
-            last_interaction_at: new Date().toISOString(),
-            total_messages_received:
-              (existingContact.total_messages_received ?? 0) + 1,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", contactId);
-
-        if (updateError) {
-          logError("Contact update failed", {
-            requestId: payload.requestId,
-            error: updateError.message,
-            code: updateError.code,
-          });
-        } else {
-          syncSocialContactToEcosystemSoon({
-            supabase,
-            contactId,
-            userId: automationOwnerUserId,
-            instagramAccountId: selectedAccount.id,
-            instagramUserId: payload.senderId,
-            username: updatedUsername,
-            fullName: contactProfileFields.full_name,
-            profilePictureUrl: contactProfileFields.profile_picture_url,
-            requestId: payload.requestId,
-          });
-          logInfo("Existing contact updated", {
-            requestId: payload.requestId,
-            contactId,
-          });
-        }
+        logError("ownerUserId is null — contact save skipped", {
+          requestId: payload.requestId,
+          igId: payload.igId,
+          accountId: selectedAccount.id,
+        });
       }
-    } catch (contactError) {
-      logError("Failed to save contact (pre-send)", {
-        requestId: payload.requestId,
-        igId: payload.igId,
-        senderId: payload.senderId,
-        accountId: selectedAccount.id,
-        ownerUserId: automationOwnerUserId,
-        error:
-          contactError instanceof Error
-            ? contactError.message
-            : String(contactError),
-        stack: contactError instanceof Error ? contactError.stack : undefined,
-      });
-    }
-  } else {
-    logError("ownerUserId is null — contact save skipped", {
-      requestId: payload.requestId,
-      igId: payload.igId,
-      accountId: selectedAccount.id,
-    });
-  }
-  // ─────────────────────────────────────────────────────────────────────
+
+      return resolvedContactId;
+    })();
 
   // ── STEP 2: Get tokens and send reply ────────────────────────────────
   logInfo("Token bundle loaded for reply", {
@@ -2557,6 +2774,137 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     return { ok: true as const, result: { sentCount, failedCount } };
   };
 
+  const autoLikeEnabled = Boolean(
+    (matched.response_flow as any)?.auto_like_comment ||
+    (matched as any).auto_like_comment
+  );
+
+  // Send public comment reply FIRST so it lands fast, and hold DM until comment succeeds + settles
+  let commentReplySucceeded = false;
+  if (
+    payload.triggerType === "comment" &&
+    payload.eventId &&
+    matched.comment_reply_enabled &&
+    matched.comment_reply_text?.trim()
+  ) {
+    let chosenReply = matched.comment_reply_text.trim();
+    const flowVariations = (matched.response_flow as any)?.comment_reply_variations;
+    if (Array.isArray(flowVariations) && flowVariations.length > 0) {
+      chosenReply = String(flowVariations[Math.floor(Math.random() * flowVariations.length)] || chosenReply).trim();
+    } else if (chosenReply.includes("|||")) {
+      const variations = chosenReply.split("|||").map((v) => v.trim()).filter(Boolean);
+      if (variations.length > 0) {
+        chosenReply = variations[Math.floor(Math.random() * variations.length)];
+      }
+    }
+    const commentReplyText = renderMessageTemplate(
+      stripBrandingWatermark(chosenReply),
+      senderProfile,
+    ).trim();
+
+    if (commentReplyText) {
+      let commentReplyResult = await sendInstagramCommentReply(
+        payload.eventId,
+        commentReplyText,
+        tokenBundle.pageAccessToken,
+        payload.requestId,
+      );
+
+      if (!commentReplyResult.ok && isTokenExpiredError(commentReplyResult.error)) {
+        try {
+          tokenBundle = await refreshAccountTokenIfNeeded(
+            {
+              ...primaryAccount,
+              token_expires_at: new Date(0).toISOString(),
+            },
+            payload.requestId,
+          );
+          commentReplyResult = await sendInstagramCommentReply(
+            payload.eventId,
+            commentReplyText,
+            tokenBundle.pageAccessToken,
+            payload.requestId,
+          );
+        } catch (refreshError) {
+          logError("Comment reply token refresh retry failed", {
+            requestId: payload.requestId,
+            automationId: matched.id,
+            commentId: payload.eventId,
+            error: refreshError instanceof Error ? refreshError.message : String(refreshError),
+          });
+        }
+      } else if (!commentReplyResult.ok && /timeout|50\d|network|fetch/i.test(commentReplyResult.error)) {
+        await sleep(0.25);
+        commentReplyResult = await sendInstagramCommentReply(
+          payload.eventId,
+          commentReplyText,
+          tokenBundle.pageAccessToken,
+          payload.requestId,
+        );
+      }
+
+      commentReplySucceeded = commentReplyResult.ok;
+      if (!commentReplyResult.ok) {
+        logError("Comment reply failed", {
+          requestId: payload.requestId,
+          automationId: matched.id,
+          commentId: payload.eventId,
+          error: commentReplyResult.error,
+        });
+      }
+    }
+  }
+
+  const igUserIdForLike =
+    selectedAccount.ig_id ||
+    selectedAccount.webhook_ig_id ||
+    payload.igId;
+  let autoLikeRanDuringSettle = false;
+
+  // Allow Instagram to surface the public comment before firing the DM push
+  const commentSettlePromise = commentReplySucceeded ? sleep(1.5) : Promise.resolve();
+  const autoLikePromise =
+    commentReplySucceeded &&
+    autoLikeEnabled &&
+    payload.triggerType === "comment" &&
+    payload.eventId &&
+    igUserIdForLike
+      ? ((autoLikeRanDuringSettle = true),
+        likeInstagramComment(
+          payload.eventId,
+          igUserIdForLike,
+          tokenBundle.pageAccessToken,
+          payload.requestId,
+        ))
+      : Promise.resolve();
+
+  const shouldAwaitLateProfile = !scopedProfileAwaited;
+  const [lateScopedProfile] = await Promise.all([
+    shouldAwaitLateProfile ? resolveScopedGraphProfile() : Promise.resolve(null),
+    commentSettlePromise,
+    autoLikePromise,
+  ]);
+
+  if (shouldAwaitLateProfile && lateScopedProfile) {
+    senderProfile = mergeSenderProfile(senderProfile, lateScopedProfile);
+    if (isProfileSelfAction(senderProfile)) {
+      logInfo("Aborting automation: resolved scoped profile matches account (self-action)", {
+        requestId: payload.requestId,
+        senderUsername: senderProfile?.username || "",
+        accountUsername,
+        automationId: matched.id,
+      });
+      return {
+        status: "ignored_self_action",
+        sentCount: 0,
+      };
+    }
+    responseActions = buildPreparedActions(senderProfile);
+  }
+
+  const primaryReplyText = getFirstMessageText(responseActions);
+  const contactIdPromise = startContactSave(senderProfile);
+
   let sendResult = await performReply(tokenBundle);
 
   if (
@@ -2583,71 +2931,22 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
     }
   }
 
-  let commentReplyAttempted = false;
   if (
-    !commentReplyAttempted &&
+    !autoLikeRanDuringSettle &&
+    autoLikeEnabled &&
     payload.triggerType === "comment" &&
     payload.eventId &&
-    matched.comment_reply_enabled &&
-    matched.comment_reply_text?.trim()
+    igUserIdForLike
   ) {
-    commentReplyAttempted = true;
-    let chosenReply = matched.comment_reply_text.trim();
-    const flowVariations = (matched.response_flow as any)?.comment_reply_variations;
-    if (Array.isArray(flowVariations) && flowVariations.length > 0) {
-      chosenReply = String(flowVariations[Math.floor(Math.random() * flowVariations.length)] || chosenReply).trim();
-    } else if (chosenReply.includes("|||")) {
-      const variations = chosenReply.split("|||").map((v) => v.trim()).filter(Boolean);
-      if (variations.length > 0) {
-        chosenReply = variations[Math.floor(Math.random() * variations.length)];
-      }
-    }
-    const commentReplyText = renderMessageTemplate(
-      stripBrandingWatermark(chosenReply),
-      senderProfile,
-    ).trim();
-    const commentReplyResult = await sendInstagramCommentReply(
+    await likeInstagramComment(
       payload.eventId,
-      commentReplyText,
+      igUserIdForLike,
       tokenBundle.pageAccessToken,
       payload.requestId,
     );
-
-    if (!commentReplyResult.ok) {
-      logError("Comment reply failed", {
-        requestId: payload.requestId,
-        automationId: matched.id,
-        commentId: payload.eventId,
-        error: commentReplyResult.error,
-      });
-    }
   }
 
-  // Auto-like triggering comment if enabled
-  const autoLikeEnabled = Boolean(
-    (matched.response_flow as any)?.auto_like_comment ||
-    (matched as any).auto_like_comment
-  );
-
-  if (
-    autoLikeEnabled &&
-    payload.triggerType === "comment" &&
-    payload.eventId
-  ) {
-    const igUserId =
-      selectedAccount.ig_id ||
-      selectedAccount.webhook_ig_id ||
-      payload.igId;
-
-    if (igUserId) {
-      await likeInstagramComment(
-        payload.eventId,
-        igUserId,
-        tokenBundle.pageAccessToken,
-        payload.requestId,
-      );
-    }
-  }
+  const contactId = await contactIdPromise;
 
   const currentStartNodeIndex = continuationSession
     ? continuationSession.next_node_index
@@ -2999,8 +3298,8 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
       const secondaryActions =
         payload.triggerType === "comment"
           ? getCommentPrivateReplyActions(
-              buildResponseActions(secondaryAutomation, senderProfile),
-            )
+            buildResponseActions(secondaryAutomation, senderProfile),
+          )
           : buildResponseActions(secondaryAutomation, senderProfile);
 
       const secondaryBrandedActions = applyDeliveryBranding(
