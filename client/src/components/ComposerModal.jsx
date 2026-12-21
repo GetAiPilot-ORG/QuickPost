@@ -65,6 +65,7 @@ import {
   extractMediaThumbnailForAi,
   buildMediaSummaryForAi,
 } from "./composer/utils/mediaThumbnailForAi";
+import { inferTrendMediaMimeType } from "../utils/trendMedia";
 
 const INSTAGRAM_POST_TYPE_PRESETS = {
   post: "ig-post-square",
@@ -1160,6 +1161,7 @@ function ComposerModal({
   };
   const [caption, setCaption] = useState("");
   const [mediaFiles, setMediaFiles] = useState([]);
+  const [isLoadingInitialMedia, setIsLoadingInitialMedia] = useState(false);
   const [isScheduled, setIsScheduled] = useState(false);
   const [scheduledAt, setScheduledAt] = useState("");
   const [postType, setPostType] = useState("post");
@@ -1569,113 +1571,130 @@ function ComposerModal({
 
   /* ── Pre-fill media from trend injection ── */
   useEffect(() => {
-    if (isOpen && initialMediaUrls?.length > 0) {
-      const loadInitialMedia = async () => {
-        try {
-          const results = await Promise.all(
-            initialMediaUrls.slice(0, 5).map(async (url) => {
+    if (!isOpen || !initialMediaUrls?.length) return;
+    let cancelled = false;
+
+    const loadInitialMedia = async () => {
+      setIsLoadingInitialMedia(true);
+      try {
+        const results = await Promise.all(
+          initialMediaUrls.slice(0, 5).map(async (url) => {
+            try {
+              let res;
+              // 1. Try direct fetch first
               try {
-                let res;
-                // 1. Try direct fetch first
+                res = await fetch(url);
+                if (!res.ok) throw new Error("Direct fetch status " + res.status);
+              } catch {
+                // 2. Fall back to backend media proxy to bypass browser CORS
+                const apiUrl = import.meta.env.DEV ? "" : (import.meta.env.VITE_API_URL || "");
+                const proxyUrl = `${apiUrl}/api/trends/proxy-media?url=${encodeURIComponent(url)}`;
+                res = await fetch(proxyUrl);
+                if (!res.ok) throw new Error("Proxy fetch status " + res.status);
+              }
+
+              const headerType = res.headers.get("content-type") || "";
+              const blob = await res.blob();
+              if (!blob || blob.size === 0) {
+                throw new Error("Empty media response");
+              }
+
+              const rawName = url.split("/").pop()?.split("?")[0] || "media";
+              const baseName = rawName.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_") || "trend_media";
+
+              // Smart mime type detection (respects video/mp4 even for extensionless CDN URLs)
+              const mimeType = inferTrendMediaMimeType({
+                blobType: blob.type,
+                headerType,
+                url,
+              });
+
+              let extension = mimeType.split("/")[1] || "jpg";
+              if (extension === "jpeg") extension = "jpg";
+              if (extension.includes("quicktime")) extension = "mov";
+
+              const file = new File([blob], `${baseName}.${extension}`, {
+                type: mimeType,
+              });
+
+              // Calculate image/video dimensions for preview and validation
+              const dimensions = await new Promise((resolve) => {
                 try {
-                  res = await fetch(url);
-                  if (!res.ok) throw new Error("Direct fetch status " + res.status);
-                } catch (directErr) {
-                  // 2. Fall back to backend media proxy to bypass browser CORS
-                  const apiUrl = import.meta.env.VITE_API_URL || "";
-                  const proxyUrl = `${apiUrl}/api/trends/proxy-media?url=${encodeURIComponent(url)}`;
-                  res = await fetch(proxyUrl);
-                  if (!res.ok) throw new Error("Proxy fetch status " + res.status);
-                }
-
-                const blob = await res.blob();
-                const rawName = url.split("/").pop()?.split("?")[0] || "media";
-                const name = rawName.replace(/[^a-zA-Z0-9_-]/g, "_") || "trend_media";
-
-                // Smart mime type detection
-                let mimeType = blob.type;
-                if (!mimeType || mimeType === "application/octet-stream") {
-                  if (
-                    url.toLowerCase().includes(".mp4") ||
-                    url.toLowerCase().includes(".m4v")
-                  )
-                    mimeType = "video/mp4";
-                  else if (url.toLowerCase().includes(".mov"))
-                    mimeType = "video/quicktime";
-                  else if (url.toLowerCase().includes(".webm"))
-                    mimeType = "video/webm";
-                  else if (url.toLowerCase().match(/\.(jpg|jpeg|png|webp|gif)/)) {
-                    const ext = url.split(".").pop().split("?")[0].toLowerCase();
-                    mimeType = "image/" + (ext === "jpg" ? "jpeg" : ext);
-                  } else {
-                    mimeType = "image/jpeg";
-                  }
-                }
-
-                // Detect extension
-                let extension = mimeType.split("/")[1] || "jpg";
-                if (extension === "jpeg") extension = "jpg";
-                if (extension.includes("quicktime")) extension = "mov";
-
-                const file = new File([blob], `${name}.${extension}`, {
-                  type: mimeType,
-                });
-
-                // Calculate image/video dimensions for preview and validation
-                const dimensions = await new Promise((resolve) => {
-                  try {
-                    if (file.type.startsWith("image/")) {
-                      const img = new Image();
-                      img.onload = () => {
-                        const d = { width: img.width, height: img.height, ratio: img.width / img.height };
-                        URL.revokeObjectURL(img.src);
-                        resolve(d);
-                      };
-                      img.onerror = () => resolve(null);
-                      img.src = URL.createObjectURL(file);
-                    } else if (file.type.startsWith("video/")) {
-                      const video = document.createElement("video");
-                      video.onloadedmetadata = () => {
-                        const d = { width: video.videoWidth, height: video.videoHeight, ratio: video.videoWidth / video.videoHeight };
-                        URL.revokeObjectURL(video.src);
-                        resolve(d);
-                      };
-                      video.onerror = () => resolve(null);
-                      video.src = URL.createObjectURL(file);
-                    } else {
+                  if (file.type.startsWith("image/")) {
+                    const img = new Image();
+                    img.onload = () => {
+                      const d = { width: img.width, height: img.height, ratio: img.width / img.height };
+                      URL.revokeObjectURL(img.src);
+                      resolve(d);
+                    };
+                    img.onerror = () => {
+                      URL.revokeObjectURL(img.src);
                       resolve(null);
-                    }
-                  } catch {
+                    };
+                    img.src = URL.createObjectURL(file);
+                  } else if (file.type.startsWith("video/")) {
+                    const video = document.createElement("video");
+                    video.preload = "metadata";
+                    video.muted = true;
+                    const timer = setTimeout(() => {
+                      URL.revokeObjectURL(video.src);
+                      resolve(null);
+                    }, 4000);
+                    video.onloadedmetadata = () => {
+                      clearTimeout(timer);
+                      const d = { width: video.videoWidth, height: video.videoHeight, ratio: video.videoWidth / video.videoHeight };
+                      URL.revokeObjectURL(video.src);
+                      resolve(d);
+                    };
+                    video.onerror = () => {
+                      clearTimeout(timer);
+                      URL.revokeObjectURL(video.src);
+                      resolve(null);
+                    };
+                    video.src = URL.createObjectURL(file);
+                  } else {
                     resolve(null);
                   }
-                });
+                } catch {
+                  resolve(null);
+                }
+              });
 
-                return {
-                  id: `initial_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-                  file,
-                  dimensions,
-                };
-              } catch (err) {
-                console.error(
-                  "Failed to load media via proxy:",
-                  url,
-                  err,
-                );
-                return null;
-              }
-            }),
-          );
+              return {
+                id: `initial_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+                file,
+                dimensions,
+              };
+            } catch (err) {
+              console.error("Failed to load media via proxy:", url, err);
+              return null;
+            }
+          }),
+        );
 
-          const validItems = results.filter(Boolean);
-          if (validItems.length > 0) {
-            setMediaFiles(validItems);
-          }
-        } catch (err) {
-          console.error("Failed to load initial media:", err);
+        if (cancelled) return;
+        const validItems = results.filter(Boolean);
+        if (validItems.length > 0) {
+          setMediaFiles(validItems);
+        } else {
+          setError("Could not load media from Trend Feed. You can still upload a video or image manually.");
         }
-      };
-      loadInitialMedia();
-    }
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Failed to load initial media:", err);
+          setError("Could not load media from Trend Feed. You can still upload a video or image manually.");
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingInitialMedia(false);
+        }
+      }
+    };
+
+    loadInitialMedia();
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, initialMediaUrls]);
 
   /* ── Scheduling helpers ── */
@@ -2693,6 +2712,26 @@ function ComposerModal({
                       label={`Media${mediaFiles.length > 0 ? ` (${mediaFiles.length}/10)` : ""}`}
                       mb={20}
                     >
+                      {isLoadingInitialMedia && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            padding: "10px 12px",
+                            marginBottom: 10,
+                            borderRadius: 10,
+                            background: "rgba(79,70,229,0.06)",
+                            border: "1px solid rgba(79,70,229,0.2)",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: "#4f46e5",
+                          }}
+                        >
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>Loading media from Trend Feed…</span>
+                        </div>
+                      )}
                       <MediaUploader
                         mediaFiles={mediaFiles}
                         setMediaFiles={setMediaFiles}
