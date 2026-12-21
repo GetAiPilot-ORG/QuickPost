@@ -106,7 +106,43 @@ router.post("/trends/remix", authenticateUser, async (req, res) => {
   }
 });
 
-// 4. Media Proxy for external images / video thumbnails to bypass browser CORS
+function inferProxyContentType(upstreamType, url) {
+  const clean = String(upstreamType || "").split(";")[0].trim().toLowerCase();
+  if (clean && clean !== "application/octet-stream" && clean !== "binary/octet-stream") {
+    return clean;
+  }
+  const lower = String(url || "").toLowerCase();
+  if (lower.includes(".mov")) return "video/quicktime";
+  if (lower.includes(".webm")) return "video/webm";
+  if (
+    /\.(mp4|m4v)(?:$|[?#])/i.test(lower) ||
+    lower.includes("/video/upload/") ||
+    lower.includes("videos.pexels.com") ||
+    lower.includes("player.vimeo.com")
+  ) {
+    return "video/mp4";
+  }
+  if (lower.includes(".png")) return "image/png";
+  if (lower.includes(".webp")) return "image/webp";
+  if (lower.includes(".gif")) return "image/gif";
+  return "image/jpeg";
+}
+
+function isBlockedProxyHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return (
+    h === "localhost" ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h.startsWith("127.") ||
+    h.startsWith("10.") ||
+    h.startsWith("192.168.") ||
+    h.startsWith("169.254.") ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+  );
+}
+
+// 4. Media Proxy for external images & videos to bypass browser CORS
 router.get("/trends/proxy-media", async (req, res) => {
   try {
     const { url } = req.query;
@@ -118,26 +154,63 @@ router.get("/trends/proxy-media", async (req, res) => {
     if (!["http:", "https:"].includes(parsed.protocol)) {
       return res.status(400).json({ error: "Invalid protocol" });
     }
+    if (isBlockedProxyHost(parsed.hostname)) {
+      return res.status(403).json({ error: "Host not allowed" });
+    }
+
+    const upstreamHeaders = {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      Accept: "video/*,image/*,*/*",
+    };
+    if (req.headers.range) {
+      upstreamHeaders.Range = req.headers.range;
+    }
 
     const response = await axios.get(url, {
       responseType: "stream",
-      timeout: 15000,
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Accept: "image/*,video/*,*/*",
-      },
+      timeout: 60000,
+      maxRedirects: 5,
+      validateStatus: (status) => status >= 200 && status < 300,
+      headers: upstreamHeaders,
     });
 
-    const contentType = response.headers["content-type"] || "image/jpeg";
+    const contentType = inferProxyContentType(response.headers["content-type"], url);
+    res.status(response.status);
     res.setHeader("Content-Type", contentType);
+    if (response.headers["content-length"]) {
+      res.setHeader("Content-Length", response.headers["content-length"]);
+    }
+    if (response.headers["accept-ranges"]) {
+      res.setHeader("Accept-Ranges", response.headers["accept-ranges"]);
+    }
+    if (response.headers["content-range"]) {
+      res.setHeader("Content-Range", response.headers["content-range"]);
+    }
     res.setHeader("Cache-Control", "public, max-age=86400");
     res.setHeader("Access-Control-Allow-Origin", "*");
+
+    req.on("close", () => {
+      if (!res.writableEnded && response.data?.destroy) {
+        response.data.destroy();
+      }
+    });
+
+    response.data.on("error", (streamErr) => {
+      console.error("[TREND-FEED] Proxy stream error:", streamErr?.message);
+      if (!res.headersSent) {
+        res.status(502).json({ error: "Media stream interrupted" });
+      } else {
+        res.end();
+      }
+    });
 
     response.data.pipe(res);
   } catch (error) {
     console.error("[TREND-FEED] Proxy media error:", error?.message);
-    res.status(502).json({ error: "Failed to fetch media from upstream" });
+    if (!res.headersSent) {
+      res.status(502).json({ error: "Failed to fetch media from upstream" });
+    }
   }
 });
 

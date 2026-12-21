@@ -33,6 +33,9 @@ import {
   Repeat,
   Film,
   Play,
+  Pause,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { PLATFORM_META, ASPECT_RATIOS } from "../data/platforms.js";
 
@@ -59,10 +62,30 @@ function useBlobUrl(file) {
   return url;
 }
 
+/* ── Video file detection (handles empty file.type on Linux/drag-drop) ── */
+function isVideoFile(file) {
+  if (!file) return false;
+  if (typeof file === "string") {
+    return /\.(mp4|m4v|mov|webm|mkv|avi)(?:$|[?#])/i.test(file) || file.includes("/video/upload/");
+  }
+  if (file.type && String(file.type).toLowerCase().startsWith("video/")) return true;
+  if (file.name && /\.(mp4|m4v|mov|webm|mkv|avi)$/i.test(file.name)) return true;
+  return false;
+}
+
 /* ── Media carousel ── */
-const MediaCarousel = memo(function MediaCarousel({ mediaFiles, cssClass }) {
+const MediaCarousel = memo(function MediaCarousel({
+  mediaFiles,
+  cssClass,
+  controlsPosition = "top-right",
+  autoPlay = true,
+}) {
   const [idx, setIdx] = useState(0);
   const [urls, setUrls] = useState([]);
+  const [isMuted, setIsMuted] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(autoPlay);
+  const [videoError, setVideoError] = useState(false);
+  const videoRef = useRef(null);
 
   useEffect(() => {
     if (!mediaFiles?.length) {
@@ -72,7 +95,7 @@ const MediaCarousel = memo(function MediaCarousel({ mediaFiles, cssClass }) {
     const created = mediaFiles.map((m) => ({
       id: m.id,
       url: URL.createObjectURL(m.file),
-      isVideo: m.file.type.startsWith("video/"),
+      isVideo: isVideoFile(m.file),
     }));
     setUrls(created);
     return () => created.forEach((u) => URL.revokeObjectURL(u.url));
@@ -82,6 +105,48 @@ const MediaCarousel = memo(function MediaCarousel({ mediaFiles, cssClass }) {
   useEffect(() => {
     setIdx(0);
   }, [mediaFiles?.length]);
+
+  const current = urls[idx];
+
+  // Reset error & sync muted property across slide transitions
+  useEffect(() => {
+    setVideoError(false);
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = isMuted;
+  }, [isMuted, current?.id]);
+
+  const handleTogglePlay = (e) => {
+    e.stopPropagation();
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      video.play().then(() => setIsPlaying(true)).catch(() => {});
+    } else {
+      video.pause();
+      setIsPlaying(false);
+    }
+  };
+
+  const handleToggleMute = (e) => {
+    e.stopPropagation();
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    const video = videoRef.current;
+    if (video) {
+      video.muted = nextMuted;
+      if (!nextMuted && video.paused) {
+        video.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
+    }
+  };
+
+  const controlsAnchorStyle =
+    controlsPosition === "story-top-right"
+      ? { top: 56, right: 10 }
+      : controlsPosition === "bottom-right"
+        ? { bottom: 10, right: 10 }
+        : { top: 10, right: 10 };
 
   if (!urls.length) {
     return (
@@ -94,7 +159,6 @@ const MediaCarousel = memo(function MediaCarousel({ mediaFiles, cssClass }) {
     );
   }
 
-  const current = urls[idx];
   return (
     <div className={`relative w-full ${cssClass} overflow-hidden bg-gray-900`}>
       <AnimatePresence mode="wait">
@@ -107,14 +171,105 @@ const MediaCarousel = memo(function MediaCarousel({ mediaFiles, cssClass }) {
           style={{ position: "absolute", inset: 0 }}
         >
           {current.isVideo ? (
-            <video
-              src={current.url}
-              className="w-full h-full object-contain bg-black"
-              muted
-              playsInline
-              autoPlay
-              loop
-            />
+            videoError ? (
+              <div
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  background: "#111",
+                  color: "#e5e7eb",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: 16,
+                  textAlign: "center",
+                  gap: 6,
+                }}
+              >
+                <Film size={24} style={{ color: "#9ca3af" }} />
+                <span style={{ fontSize: 11, fontWeight: 600 }}>
+                  Browser preview doesn&apos;t support this video codec
+                </span>
+                <span style={{ fontSize: 10, color: "#9ca3af", lineHeight: 1.4 }}>
+                  It will be transcoded to H.264/AAC automatically when published.
+                </span>
+              </div>
+            ) : (
+              <>
+                <video
+                  ref={videoRef}
+                  src={current.url}
+                  className="w-full h-full object-contain bg-black"
+                  muted={isMuted}
+                  playsInline
+                  autoPlay={autoPlay}
+                  loop
+                  onClick={handleTogglePlay}
+                  onPlay={() => setIsPlaying(true)}
+                  onPause={() => setIsPlaying(false)}
+                  onError={() => setVideoError(true)}
+                  style={{ cursor: "pointer" }}
+                />
+                <div
+                  style={{
+                    position: "absolute",
+                    ...controlsAnchorStyle,
+                    zIndex: 10,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={handleTogglePlay}
+                    aria-label={isPlaying ? "Pause video" : "Play video"}
+                    title={isPlaying ? "Pause" : "Play"}
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: "50%",
+                      border: "1px solid rgba(255,255,255,0.25)",
+                      background: "rgba(0,0,0,0.68)",
+                      backdropFilter: "blur(6px)",
+                      WebkitBackdropFilter: "blur(6px)",
+                      color: "white",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      padding: 0,
+                    }}
+                  >
+                    {isPlaying ? <Pause size={13} /> : <Play size={13} style={{ marginLeft: 1 }} />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    aria-label={isMuted ? "Unmute video" : "Mute video"}
+                    title={isMuted ? "Unmute" : "Mute"}
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: "50%",
+                      border: "1px solid rgba(255,255,255,0.25)",
+                      background: isMuted ? "rgba(0,0,0,0.68)" : "rgba(255,255,255,0.94)",
+                      backdropFilter: "blur(6px)",
+                      WebkitBackdropFilter: "blur(6px)",
+                      color: isMuted ? "white" : "#111",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      padding: 0,
+                    }}
+                  >
+                    {isMuted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                  </button>
+                </div>
+              </>
+            )
           ) : (
             <img
               src={current.url}
@@ -235,7 +390,15 @@ const InstagramPreview = memo(
     const coverUrl = useBlobUrl(thumbnailFile);
 
     const [isHovered, setIsHovered] = useState(false);
+    const [isReelMuted, setIsReelMuted] = useState(true);
+    const [isReelPlaying, setIsReelPlaying] = useState(false);
     const videoRef = useRef(null);
+
+    useEffect(() => {
+      const video = videoRef.current;
+      if (!video) return;
+      video.muted = isReelMuted;
+    }, [isReelMuted, reelVideoUrl]);
 
     useEffect(() => {
       const video = videoRef.current;
@@ -244,12 +407,28 @@ const InstagramPreview = memo(
       if (isHovered && reelVideoUrl) {
         const playPromise = video.play();
         if (playPromise !== undefined) {
-          playPromise.catch(() => {});
+          playPromise.then(() => setIsReelPlaying(true)).catch(() => {});
         }
-      } else {
+      } else if (isReelMuted) {
+        // Only auto-pause on mouse leave when muted (hover preview); keep playing if user turned sound on
         video.pause();
+        setIsReelPlaying(false);
       }
-    }, [isHovered, reelVideoUrl]);
+    }, [isHovered, reelVideoUrl, isReelMuted]);
+
+    const handleToggleReelMute = (e) => {
+      e.stopPropagation();
+      const nextMuted = !isReelMuted;
+      setIsReelMuted(nextMuted);
+      const video = videoRef.current;
+      if (video) {
+        video.muted = nextMuted;
+        if (!nextMuted && video.paused) {
+          video.play().then(() => setIsReelPlaying(true)).catch(() => {});
+          setIsHovered(true);
+        }
+      }
+    };
 
     if (isReel) {
       return (
@@ -261,10 +440,11 @@ const InstagramPreview = memo(
             const video = videoRef.current;
             if (!video) return;
             if (video.paused) {
-              video.play().catch(() => {});
+              video.play().then(() => setIsReelPlaying(true)).catch(() => {});
               setIsHovered(true);
             } else {
               video.pause();
+              setIsReelPlaying(false);
               setIsHovered(false);
             }
           }}
@@ -282,10 +462,12 @@ const InstagramPreview = memo(
               <video
                 ref={videoRef}
                 src={reelVideoUrl}
-                muted
+                muted={isReelMuted}
                 playsInline
                 loop
                 preload="metadata"
+                onPlay={() => setIsReelPlaying(true)}
+                onPause={() => setIsReelPlaying(false)}
                 style={{
                   width: "100%",
                   height: "100%",
@@ -307,13 +489,41 @@ const InstagramPreview = memo(
                     objectFit: "cover",
                     zIndex: 1,
                     transition: "opacity 0.25s ease",
-                    opacity: isHovered ? 0 : 1,
+                    opacity: isReelPlaying ? 0 : 1,
                     pointerEvents: "none",
                   }}
                 />
               )}
-              {/* Subtle play indicator when paused and not hovered */}
-              {!isHovered && (
+              {/* Floating Sound Toggle (top-right so it never overlaps Reel action icons) */}
+              <button
+                type="button"
+                onClick={handleToggleReelMute}
+                aria-label={isReelMuted ? "Unmute reel" : "Mute reel"}
+                title={isReelMuted ? "Unmute" : "Mute"}
+                style={{
+                  position: "absolute",
+                  top: 10,
+                  right: 10,
+                  zIndex: 6,
+                  width: 30,
+                  height: 30,
+                  borderRadius: "50%",
+                  border: "1px solid rgba(255,255,255,0.25)",
+                  background: isReelMuted ? "rgba(0,0,0,0.58)" : "rgba(255,255,255,0.92)",
+                  backdropFilter: "blur(6px)",
+                  WebkitBackdropFilter: "blur(6px)",
+                  color: isReelMuted ? "white" : "#111",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+              >
+                {isReelMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              </button>
+              {/* Subtle play indicator when paused */}
+              {!isReelPlaying && (
                 <div
                   style={{
                     position: "absolute",
@@ -400,23 +610,27 @@ const InstagramPreview = memo(
             aspectRatio: "9/16",
           }}
         >
-          <MediaCarousel mediaFiles={mediaFiles} cssClass={cssClass} />
+          <MediaCarousel
+            mediaFiles={mediaFiles}
+            cssClass="h-full"
+            controlsPosition="story-top-right"
+          />
           {/* Story Progress Bars */}
-          <div style={{ position: "absolute", top: 8, left: 0, right: 0, padding: "0 8px", display: "flex", gap: 4 }}>
+          <div style={{ position: "absolute", top: 8, left: 0, right: 0, padding: "0 8px", display: "flex", gap: 4, pointerEvents: "none", zIndex: 4 }}>
             <div style={{ flex: 1, height: 2, background: "white", borderRadius: 2 }} />
             <div style={{ flex: 1, height: 2, background: "rgba(255,255,255,0.4)", borderRadius: 2 }} />
           </div>
           {/* Story Header */}
-          <div style={{ position: "absolute", top: 20, left: 12, display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ position: "absolute", top: 20, left: 12, display: "flex", alignItems: "center", gap: 8, pointerEvents: "none", zIndex: 4 }}>
             <UserAvatar user={user} picture={platformPicture} size={32} />
             <span style={{ color: "white", fontSize: 12, fontWeight: 700 }}>{username}</span>
             <span style={{ color: "rgba(255,255,255,0.6)", fontSize: 11 }}>1h</span>
           </div>
-          <div style={{ position: "absolute", top: 24, right: 12 }}>
+          <div style={{ position: "absolute", top: 24, right: 12, pointerEvents: "none", zIndex: 4 }}>
             <MoreHorizontal size={20} color="white" />
           </div>
           {/* Story Bottom Reply */}
-          <div style={{ position: "absolute", bottom: 16, left: 12, right: 12, display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ position: "absolute", bottom: 16, left: 12, right: 12, display: "flex", alignItems: "center", gap: 12, pointerEvents: "none", zIndex: 4 }}>
             <div style={{ flex: 1, border: "1px solid rgba(255,255,255,0.5)", borderRadius: 20, padding: "8px 16px", color: "white", fontSize: 13 }}>
               Send message
             </div>
@@ -529,6 +743,16 @@ const YouTubePreview = memo(
     platformData,
   }) => {
     const thumbUrl = useBlobUrl(thumbnailFile);
+    const hasUploadedVideo = useMemo(
+      () => (mediaFiles || []).some((m) => isVideoFile(m?.file)),
+      [mediaFiles]
+    );
+    const [playingBehindThumb, setPlayingBehindThumb] = useState(false);
+
+    useEffect(() => {
+      setPlayingBehindThumb(false);
+    }, [thumbUrl, mediaFiles]);
+
     const metrics = usePlatformMetrics(caption);
     const username = platformUsername || user?.name || "Your Channel";
     const isShorts = selectedSizePreset === "yt-shorts";
@@ -544,14 +768,39 @@ const YouTubePreview = memo(
             aspectRatio: "9/16",
           }}
         >
-          {thumbUrl ? (
-            <img
-              src={thumbUrl}
-              style={{ width: "100%", height: "100%", objectFit: "cover" }}
-              alt="Custom Shorts Thumbnail"
-            />
+          {thumbUrl && !playingBehindThumb ? (
+            <div
+              onClick={() => hasUploadedVideo && setPlayingBehindThumb(true)}
+              style={{ width: "100%", height: "100%", position: "relative", cursor: hasUploadedVideo ? "pointer" : "default" }}
+            >
+              <img
+                src={thumbUrl}
+                style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                alt="Custom Shorts Thumbnail"
+              />
+              {hasUploadedVideo && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "50%",
+                    left: "50%",
+                    transform: "translate(-50%, -50%)",
+                    width: 44,
+                    height: 44,
+                    borderRadius: "50%",
+                    background: "rgba(0,0,0,0.6)",
+                    border: "1px solid rgba(255,255,255,0.3)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Play size={20} color="white" style={{ marginLeft: 2 }} />
+                </div>
+              )}
+            </div>
           ) : (
-            <MediaCarousel mediaFiles={mediaFiles} cssClass={cssClass} />
+            <MediaCarousel mediaFiles={mediaFiles} cssClass="h-full" controlsPosition="top-right" />
           )}
           {/* Shorts Overlay */}
           <div
@@ -563,6 +812,7 @@ const YouTubePreview = memo(
               padding: "80px 12px 16px",
               background: "linear-gradient(transparent, rgba(0,0,0,0.9))",
               pointerEvents: "none",
+              zIndex: 4,
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
@@ -574,7 +824,7 @@ const YouTubePreview = memo(
               {platformData?.youtube?.title || caption || "This is a YouTube Short #shorts"}
             </p>
           </div>
-          <div style={{ position: "absolute", right: 10, bottom: 60, display: "flex", flexDirection: "column", gap: 24, alignItems: "center" }}>
+          <div style={{ position: "absolute", right: 10, bottom: 60, display: "flex", flexDirection: "column", gap: 24, alignItems: "center", pointerEvents: "none", zIndex: 4 }}>
             <div style={{ textAlign: "center" }}><ThumbsUp size={26} color="white" fill="white" /><span style={{ color: "white", fontSize: 11, marginTop: 4, fontWeight: 600 }}>{metrics.likes}</span></div>
             <div style={{ textAlign: "center" }}><ThumbsDown size={26} color="white" fill="white" /><span style={{ color: "white", fontSize: 11, marginTop: 4, fontWeight: 600 }}>Dislike</span></div>
             <div style={{ textAlign: "center" }}><MessageSquare size={26} color="white" fill="white" /><span style={{ color: "white", fontSize: 11, marginTop: 4, fontWeight: 600 }}>{metrics.comments}</span></div>
@@ -601,14 +851,39 @@ const YouTubePreview = memo(
           className={`relative w-full ${cssClass}`}
           style={{ overflow: "hidden", background: "#f8f9fa" }}
         >
-          {thumbUrl ? (
-            <img
-              src={thumbUrl}
-              className="w-full h-full object-contain bg-black"
-              alt="Thumbnail"
-            />
+          {thumbUrl && !playingBehindThumb ? (
+            <div
+              onClick={() => hasUploadedVideo && setPlayingBehindThumb(true)}
+              style={{ width: "100%", height: "100%", position: "relative", cursor: hasUploadedVideo ? "pointer" : "default" }}
+            >
+              <img
+                src={thumbUrl}
+                className="w-full h-full object-contain bg-black"
+                alt="Thumbnail"
+              />
+              {hasUploadedVideo && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "50%",
+                    left: "50%",
+                    transform: "translate(-50%, -50%)",
+                    width: 44,
+                    height: 44,
+                    borderRadius: "50%",
+                    background: "rgba(0,0,0,0.65)",
+                    border: "1px solid rgba(255,255,255,0.3)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Play size={20} color="white" style={{ marginLeft: 2 }} />
+                </div>
+              )}
+            </div>
           ) : (
-            <MediaCarousel mediaFiles={mediaFiles} cssClass={cssClass} />
+            <MediaCarousel mediaFiles={mediaFiles} cssClass={cssClass} controlsPosition="top-right" />
           )}
           <span
             style={{
@@ -621,6 +896,8 @@ const YouTubePreview = memo(
               fontWeight: 800,
               padding: "2px 5px",
               borderRadius: 4,
+              pointerEvents: "none",
+              zIndex: 4,
             }}
           >
             0:00

@@ -93,6 +93,7 @@ import toast from "react-hot-toast";
 import { useAuth } from "../context/AuthContext";
 import apiClient from "../utils/apiClient";
 import ComposerModal from "../components/ComposerModal";
+import { getDirectVideoUrl, getBestTrendMediaUrls } from "../utils/trendMedia";
 import {
   STARTER_TOPIC_IDS,
   TOPIC_META,
@@ -437,8 +438,14 @@ function getYouTubeVideoId(post) {
 function getBestMediaUrl(post) {
   if (!post) return null;
   const videoId = getYouTubeVideoId(post);
-  const ytThumb = videoId ? `https://img.youtube.com/vi/${videoId}/hqdefault.jpg` : null;
-  return post.thumbnail_url || ytThumb || post.video_url || post.full_image_url || null;
+  const urls = getBestTrendMediaUrls(post, videoId);
+  return urls[0] || null;
+}
+
+function getBestMediaUrls(post) {
+  if (!post) return [];
+  const videoId = getYouTubeVideoId(post);
+  return getBestTrendMediaUrls(post, videoId);
 }
 
 function getPlatformMeta(platform) {
@@ -1116,7 +1123,9 @@ function TrendDetailsBottomSheet({ isOpen, onClose, post, onRemix, onCompose, on
     post.source_platform === "youtube" || post.target_platform === "youtube"
       ? getYouTubeVideoId(post)
       : null;
-  const mediaUrl = post.video_url || post.full_image_url || post.thumbnail_url;
+  const directVideoUrl = getDirectVideoUrl(post);
+  const mediaUrl = directVideoUrl || post.full_image_url || post.thumbnail_url;
+  const isSilentPexelsVideo = post.source_platform === "pexels" && Boolean(directVideoUrl);
   const effectivePlatform = post.source_platform === "socialpilot"
     ? (post.target_platform || (post.creator?.startsWith("@") ? "instagram" : "socialpilot"))
     : post.source_platform;
@@ -1215,11 +1224,12 @@ function TrendDetailsBottomSheet({ isOpen, onClose, post, onRemix, onCompose, on
                   allowFullScreen
                 />
               </div>
-            ) : post.video_url ? (
-              <div className="flex items-center justify-center w-full py-1">
+            ) : directVideoUrl ? (
+              <div className="flex flex-col items-center justify-center w-full py-1 gap-2">
                 <div className="relative inline-block max-w-full rounded-2xl overflow-hidden shadow-sm bg-neutral-950">
                   <video
-                    src={post.video_url}
+                    src={directVideoUrl}
+                    poster={post.thumbnail_url || undefined}
                     autoPlay
                     loop
                     controls
@@ -1227,6 +1237,11 @@ function TrendDetailsBottomSheet({ isOpen, onClose, post, onRemix, onCompose, on
                     className="max-h-[58vh] w-auto max-w-full h-auto object-contain block mx-auto rounded-2xl"
                   />
                 </div>
+                {isSilentPexelsVideo && (
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    Stock B-roll video from Pexels (silent by default — add your own audio/voiceover in editing or Instagram Reels).
+                  </p>
+                )}
               </div>
             ) : mediaUrl ? (
               <div className="flex items-center justify-center w-full py-1">
@@ -3081,10 +3096,20 @@ export default function TrendFeedPage() {
     } else {
       const post = postOrPayload;
       const initialText = `${post.title || post.caption || "Trending insight"}\n\nVia ${post.source_platform?.toUpperCase() || "TREND"} (${post.source_url || ""})`;
-      const media = getBestMediaUrl(post);
+      const mediaUrls = getBestMediaUrls(post);
+      if (
+        (post.source_platform === "youtube" || post.target_platform === "youtube") &&
+        getYouTubeVideoId(post) &&
+        !getDirectVideoUrl(post)
+      ) {
+        toast("YouTube videos can't be downloaded directly — loaded thumbnail & idea into Composer.", {
+          icon: "ℹ️",
+          duration: 4500,
+        });
+      }
       setComposerInitialData({
         caption: initialText,
-        mediaUrls: media ? [media] : [],
+        mediaUrls,
         hashtags: (post.niche_tags || []).filter((t) => t && !t.includes(" ")),
       });
     }
