@@ -5,8 +5,8 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "node --watch --watch-path=src --watch-path=.env src/index.js",
+    "start": "node init && node src/index.js",
+    "dev": "node init && node --watch --watch-path=src --watch-path=.env src/index.js",
     "worker:trends:youtube": "node src/workers/trendYoutubeWorker.js",
     "worker:trends:reddit": "node src/workers/trendRedditWorker.js",
     "worker:trends:bluesky": "node src/workers/trendBlueskyWorker.js",

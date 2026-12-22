@@ -1,0 +1,20 @@
+# Prevent Apache mod_dir from issuing 301 trailing-slash redirects on /pricing, /login, /privacy, /terms
+DirectorySlash Off
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+
+  # Let API and existing static files pass through untouched
+  RewriteRule ^api/ - [L]
+  RewriteCond %{REQUEST_FILENAME} -f
+  RewriteRule ^ - [L]
+
+  # Serve pre-rendered per-route static HTML (200 OK, no trailing-slash 301 redirect)
+  RewriteCond %{DOCUMENT_ROOT}/$1/index.html -f
+  RewriteRule ^(.+?)/?$ $1/index.html [L]
+
+  # SPA fallback for dynamic/authenticated routes (/dashboard/*, /auth/*, etc.)
+  RewriteRule ^ index.html [L]
+</IfModule>

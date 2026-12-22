@@ -2,9 +2,6 @@ node_modules/
 dist/
 coverage/
 
-.env
-.env.production
-.env.staging
 production.env
 .env*.local
 .env.vercel
@@ -25,3 +22,4 @@ uploads/*.avi
 # Scratch and test files
 scratch/
 .agents
+config.bat
