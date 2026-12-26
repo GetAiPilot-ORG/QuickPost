@@ -78,30 +78,40 @@ export function getJob(jobId) {
   return job;
 }
 
+function canAccessJob(job, userOrId) {
+  if (!job) return false;
+  if (typeof userOrId === 'string') return job.userId === userOrId || job.meta?.actorUserId === userOrId;
+  const userIds = new Set([userOrId?.userId, userOrId?.authUserId, userOrId?.workspaceOwnerId].filter(Boolean));
+  if (userOrId?.workspaceId && job.meta?.workspaceId) {
+    return String(job.meta.workspaceId) === String(userOrId.workspaceId);
+  }
+  return userIds.has(job.userId) || userIds.has(job.meta?.actorUserId);
+}
+
 /**
- * Get all jobs belonging to a user, sorted newest-first.
- * @param {string} userId
+ * Get all jobs belonging to a user or active workspace, sorted newest-first.
+ * @param {string|Object} userOrId
  * @returns {Job[]}
  */
-export function getJobsForUser(userId) {
+export function getJobsForUser(userOrId) {
   const now = Date.now();
   return Array.from(jobs.values())
-    .filter(j => j.userId === userId && j.expiresAt > now)
+    .filter(j => canAccessJob(j, userOrId) && j.expiresAt > now)
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export function deleteJob(jobId, userId) {
+export function deleteJob(jobId, userOrId) {
   const job = jobs.get(jobId);
-  if (!job || job.userId !== userId) return false;
+  if (!canAccessJob(job, userOrId)) return false;
   jobs.delete(jobId);
   return true;
 }
 
-export function clearTerminalJobsForUser(userId) {
+export function clearTerminalJobsForUser(userOrId) {
   let removed = 0;
   for (const [id, job] of jobs.entries()) {
     if (
-      job.userId === userId &&
+      canAccessJob(job, userOrId) &&
       (job.status === 'completed' || job.status === 'failed' || job.status === 'stalled')
     ) {
       jobs.delete(id);
@@ -110,6 +120,8 @@ export function clearTerminalJobsForUser(userId) {
   }
   return removed;
 }
+
+export { canAccessJob };
 
 /**
  * Update a job's fields and emit a 'updated' event.

@@ -3,6 +3,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { useWorkspace } from "../context/WorkspaceContext";
+import { CheckSquare, Settings, Plus, Check as CheckIcon } from "lucide-react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   DashboardSpeed01Icon,
@@ -32,7 +34,7 @@ import PinterestConnectModal from "./PinterestConnectModal";
 import LinkedInConnectModal from "./LinkedInConnectModal";
 import MastodonConnectModal from "./MastodonConnectModal";
 import FacebookSetupModal from "./FacebookSetupModal";
-import apiClient from "../utils/apiClient";
+import apiClient, { buildOAuthUrl } from "../utils/apiClient";
 import { startAutoDMInstagramOAuth } from "../services/autodm/supabaseClient";
 import { countConnectedTargets } from "../utils/connectedAccounts";
 
@@ -189,7 +191,22 @@ function Sidebar({ onClose }) {
       : null;
 
   const { user, connectedAccounts, refreshAccounts, logout, loading, profileLoading } = useAuth();
+  const {
+    workspaces,
+    activeWorkspace,
+    capabilities,
+    ownerEntitlements,
+    pendingReviewCount,
+    switchWorkspace,
+    createWorkspace,
+  } = useWorkspace();
   const { confirm, alert } = useDialog();
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const [newWorkspaceOpen, setNewWorkspaceOpen] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState("");
+  const [newWorkspaceColor, setNewWorkspaceColor] = useState("#ff5600");
+  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [workspaceCreateError, setWorkspaceCreateError] = useState("");
   const [expandedPlatforms, setExpandedPlatforms] = useState({});
   const [showChannelsPopover, setShowChannelsPopover] = useState(false);
   const [popoverCoords, setPopoverCoords] = useState({ top: 0, left: 0 });
@@ -255,14 +272,17 @@ function Sidebar({ onClose }) {
     setShowFacebookModal(true);
   };
   const canConnectNewPlatform = async (platformId) => {
-    const limit = user?.entitlements?.limits?.social_accounts ?? Infinity;
+    const limit =
+      ownerEntitlements?.limits?.social_accounts ??
+      user?.entitlements?.limits?.social_accounts ??
+      Infinity;
     const platformAccounts = connectedAccounts?.[`${platformId}Accounts`] || [];
     const alreadyConnected = Boolean(connectedAccounts?.[platformId]?.connected || platformAccounts.length);
     if (alreadyConnected || countConnectedTargets(connectedAccounts) < limit) return true;
 
     await alert(
       "Upgrade Required",
-      `You have reached your limit of ${limit} social account${limit === 1 ? "" : "s"} on the ${user?.entitlements?.plan?.name || "Free"} plan. Please upgrade to connect more channels.`,
+      `You have reached your limit of ${limit} social account${limit === 1 ? "" : "s"} on the ${ownerEntitlements?.plan?.name || user?.entitlements?.plan?.name || "Free"} plan. Please upgrade to connect more channels.`,
       { intent: "warning" },
     );
     return false;
@@ -277,8 +297,7 @@ function Sidebar({ onClose }) {
     }
     canConnectNewPlatform("threads").then((allowed) => {
       if (!allowed) return;
-      const apiUrl = import.meta.env.VITE_API_URL || "";
-      window.location.href = `${apiUrl}/api/auth/threads?token=${token}`;
+      window.location.href = buildOAuthUrl("threads", token);
     });
   };
   const handleConnectX = () => {
@@ -291,9 +310,8 @@ function Sidebar({ onClose }) {
     }
     canConnectNewPlatform("x").then((allowed) => {
       if (!allowed) return;
-      const apiUrl = import.meta.env.VITE_API_URL || "";
       setConnectingPlatform("x");
-      window.location.href = `${apiUrl}/api/auth/x?token=${token}`;
+      window.location.href = buildOAuthUrl("x", token);
     });
   };
   const handleConnectReddit = () => {
@@ -304,9 +322,8 @@ function Sidebar({ onClose }) {
       });
       return;
     }
-    const apiUrl = import.meta.env.VITE_API_URL || "";
     setConnectingPlatform("reddit");
-    window.location.href = `${apiUrl}/api/auth/reddit?token=${token}`;
+    window.location.href = buildOAuthUrl("reddit", token);
   };
   const handleConnectYouTube = () => {
     const token = localStorage.getItem("quickpost_token");
@@ -316,8 +333,7 @@ function Sidebar({ onClose }) {
       });
       return;
     }
-    const apiUrl = import.meta.env.VITE_API_URL || "";
-    window.location.href = `${apiUrl}/api/auth/youtube?token=${token}`;
+    window.location.href = buildOAuthUrl("youtube", token);
   };
   const handleConnectGoogleBusiness = () => {
     const token = localStorage.getItem("quickpost_token");
@@ -327,8 +343,7 @@ function Sidebar({ onClose }) {
       });
       return;
     }
-    const apiUrl = import.meta.env.VITE_API_URL || "";
-    window.location.href = `${apiUrl}/api/auth/googleBusiness?token=${token}`;
+    window.location.href = buildOAuthUrl("googleBusiness", token);
   };
 
   const handleConnectPinterest = () => {
@@ -339,8 +354,7 @@ function Sidebar({ onClose }) {
       });
       return;
     }
-    const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:5000";
-    window.location.href = `${apiUrl}/api/auth/pinterest?token=${token}`;
+    window.location.href = buildOAuthUrl("pinterest", token);
   };
   const handleDisconnect = async (platform) => {
     const message = platform === "instagram"
@@ -714,6 +728,217 @@ function Sidebar({ onClose }) {
         </Link>
       </div>
 
+      {/* ── Workspace Switcher ── */}
+      {user && (
+        <div style={{ padding: "8px 12px 6px", position: "relative" }}>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMenuOpen((o) => !o)}
+            style={{
+              width: "100%",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "7px 10px",
+              borderRadius: "var(--r-btn)",
+              background: "var(--white)",
+              border: "1px solid #d3cec6",
+              cursor: "pointer",
+              textAlign: "left",
+            }}
+          >
+            <span
+              style={{
+                width: 9,
+                height: 9,
+                borderRadius: "50%",
+                backgroundColor: activeWorkspace?.color || "#ff5600",
+                flexShrink: 0,
+              }}
+            />
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <span
+                style={{
+                  display: "block",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: "var(--ink)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {activeWorkspace?.name || "Personal Workspace"}
+              </span>
+              {(workspaces || []).length > 1 || !activeWorkspace?.is_personal ? (
+                <span
+                  style={{
+                    display: "block",
+                    fontSize: 10,
+                    color: "var(--slate)",
+                    textTransform: "capitalize",
+                  }}
+                >
+                  {capabilities?.role || "admin"} workspace
+                </span>
+              ) : null}
+            </span>
+            <HugeiconsIcon
+              icon={ChevronDownIcon}
+              size={14}
+              strokeWidth={1.8}
+              style={{
+                color: "var(--slate)",
+                transform: workspaceMenuOpen ? "rotate(180deg)" : "rotate(0deg)",
+                transition: "transform 0.15s",
+                flexShrink: 0,
+              }}
+            />
+          </button>
+
+          {workspaceMenuOpen && (
+            <div
+              style={{
+                position: "absolute",
+                top: "calc(100% + 2px)",
+                left: 12,
+                right: 12,
+                zIndex: 60,
+                background: "#ffffff",
+                border: "1px solid #d3cec6",
+                borderRadius: 10,
+                boxShadow: "0 12px 28px rgba(17,17,17,0.12)",
+                padding: 6,
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+                maxHeight: 260,
+                overflowY: "auto",
+              }}
+            >
+              {(workspaces || []).map((ws) => {
+                const isSelected = ws.id === activeWorkspace?.id;
+                return (
+                  <button
+                    key={ws.id}
+                    type="button"
+                    onClick={async () => {
+                      setWorkspaceMenuOpen(false);
+                      if (!isSelected) {
+                        await switchWorkspace(ws.id);
+                      }
+                    }}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      width: "100%",
+                      padding: "7px 8px",
+                      borderRadius: 7,
+                      border: "none",
+                      background: isSelected ? "#f5f1ec" : "transparent",
+                      cursor: "pointer",
+                      textAlign: "left",
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: "50%",
+                        backgroundColor: ws.color || "#ff5600",
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      <span
+                        style={{
+                          display: "block",
+                          fontSize: 12,
+                          fontWeight: isSelected ? 700 : 500,
+                          color: "#111111",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {ws.name}
+                      </span>
+                      <span
+                        style={{
+                          display: "block",
+                          fontSize: 10,
+                          color: "#6f6960",
+                          textTransform: "capitalize",
+                        }}
+                      >
+                        {ws.role}
+                      </span>
+                    </span>
+                    {isSelected && <CheckIcon size={13} color="#ff5600" />}
+                  </button>
+                );
+              })}
+
+              <div style={{ borderTop: "1px solid #ebe6de", marginTop: 4, paddingTop: 4, display: "flex", flexDirection: "column", gap: 2 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false);
+                    navigate("/dashboard/settings");
+                    if (onClose) onClose();
+                  }}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    width: "100%",
+                    padding: "6px 8px",
+                    borderRadius: 7,
+                    border: "none",
+                    background: "transparent",
+                    color: "#3b3732",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    cursor: "pointer",
+                    textAlign: "left",
+                  }}
+                >
+                  <Settings size={13} />
+                  <span>Workspace &amp; Team</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false);
+                    setWorkspaceCreateError("");
+                    setNewWorkspaceOpen(true);
+                  }}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    width: "100%",
+                    padding: "6px 8px",
+                    borderRadius: 7,
+                    border: "none",
+                    background: "transparent",
+                    color: "#ff5600",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    textAlign: "left",
+                  }}
+                >
+                  <Plus size={14} />
+                  <span>New Workspace</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Scrollable body ── */}
       <div
         className="flex-1 overflow-y-auto custom-scrollbar"
@@ -721,48 +946,74 @@ function Sidebar({ onClose }) {
       >
         {/* ── Primary nav ── */}
         <div style={{ marginBottom: 12 }}>
-          {[
-            {
-              to: "/dashboard",
-              label: "Dashboard",
-              icon: <HugeiconsIcon icon={DashboardSpeed01Icon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/analytics",
-              label: "All Channels",
-              icon: <HugeiconsIcon icon={Analytics01Icon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/queue",
-              label: "Scheduled Queue",
-              icon: <HugeiconsIcon icon={Calendar03Icon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/instapilot",
-              label: "GAP InstaPilot",
-              icon: <HugeiconsIcon icon={InstagramIcon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/youtube",
-              label: "YouTube Studio",
-              icon: <HugeiconsIcon icon={YoutubeIcon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/trends",
-              label: "Trend Feed",
-              icon: <HugeiconsIcon icon={FlameIcon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/inbox",
-              label: "Social Inbox",
-              icon: <HugeiconsIcon icon={Message01Icon} size={20} strokeWidth={1.8} />,
-            },
-            {
-              to: "/dashboard/auto-dm",
-              label: "GAP AutoDM",
-              icon: <HugeiconsIcon icon={WorkflowSquare01Icon} size={20} strokeWidth={1.8} />,
-            },
-          ].map(({ to, label, icon }) => {
+          {(capabilities?.review_only_access
+            ? [
+                {
+                  to: "/dashboard/review",
+                  label: "Review Inbox",
+                  badge: pendingReviewCount > 0 ? pendingReviewCount : null,
+                  icon: <CheckSquare size={18} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/queue",
+                  label: "Scheduled Queue",
+                  icon: <HugeiconsIcon icon={Calendar03Icon} size={20} strokeWidth={1.8} />,
+                },
+              ]
+            : [
+                {
+                  to: "/dashboard",
+                  label: "Dashboard",
+                  icon: <HugeiconsIcon icon={DashboardSpeed01Icon} size={20} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/analytics",
+                  label: "All Channels",
+                  icon: <HugeiconsIcon icon={Analytics01Icon} size={20} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/queue",
+                  label: "Scheduled Queue",
+                  badge: pendingReviewCount > 0 && activeWorkspace?.require_client_review ? pendingReviewCount : null,
+                  icon: <HugeiconsIcon icon={Calendar03Icon} size={20} strokeWidth={1.8} />,
+                },
+                ...(capabilities?.role === "approver"
+                  ? [
+                      {
+                        to: "/dashboard/review",
+                        label: "Review Inbox",
+                        badge: pendingReviewCount > 0 ? pendingReviewCount : null,
+                        icon: <CheckSquare size={18} strokeWidth={1.8} />,
+                      },
+                    ]
+                  : []),
+                {
+                  to: "/dashboard/instapilot",
+                  label: "GAP InstaPilot",
+                  icon: <HugeiconsIcon icon={InstagramIcon} size={20} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/youtube",
+                  label: "YouTube Studio",
+                  icon: <HugeiconsIcon icon={YoutubeIcon} size={20} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/trends",
+                  label: "Trend Feed",
+                  icon: <HugeiconsIcon icon={FlameIcon} size={20} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/inbox",
+                  label: "Social Inbox",
+                  icon: <HugeiconsIcon icon={Message01Icon} size={20} strokeWidth={1.8} />,
+                },
+                {
+                  to: "/dashboard/auto-dm",
+                  label: "GAP AutoDM",
+                  icon: <HugeiconsIcon icon={WorkflowSquare01Icon} size={20} strokeWidth={1.8} />,
+                },
+              ]
+          ).map(({ to, label, icon, badge }) => {
             const active = isActive(to);
             const isLocked = false;
             const isAutoDM = to === "/dashboard/auto-dm";
@@ -783,6 +1034,20 @@ function Sidebar({ onClose }) {
                   {icon}
                 </span>
                 <span style={{ flex: 1 }}>{label}</span>
+                {badge ? (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      fontWeight: 700,
+                      padding: "1px 6px",
+                      borderRadius: 999,
+                      background: "#ff5600",
+                      color: "#ffffff",
+                    }}
+                  >
+                    {badge}
+                  </span>
+                ) : null}
                 {isLocked && <HugeiconsIcon icon={LockKeyIcon} size={14} strokeWidth={1.5} style={{ opacity: 0.5 }} />}
               </>
             );
@@ -941,6 +1206,7 @@ function Sidebar({ onClose }) {
         </div>
 
         {/* ── Connected platforms ── */}
+        {!capabilities?.review_only_access && (
         <div style={{ marginTop: 8 }}>
           {(() => {
             const connectedPlatforms = connectedTargets;
@@ -973,6 +1239,7 @@ function Sidebar({ onClose }) {
                     gap: 6,
                   }}
                 >
+                  {capabilities?.can_connect && (
                   <button
                     ref={plusButtonRef}
                     onClick={(e) => {
@@ -1002,6 +1269,7 @@ function Sidebar({ onClose }) {
                   >
                     <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} style={{ color: "var(--side-ink)" }} />
                   </button>
+                  )}
                   {connectedPlatforms.length > 0 && (
                     <div
                       style={{
@@ -1247,6 +1515,7 @@ function Sidebar({ onClose }) {
             )}
           </AnimatePresence>
         </div>
+        )}
       </div>
 
       {/* ── Footer ── */}
@@ -1294,19 +1563,29 @@ function Sidebar({ onClose }) {
                 )}
               </div>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="qp-sidebar-account-name" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {user.organization_name || user.name || "My Organization"}
-                  </span>
-                  {user.plan && (
-                    <span className={`qp-sidebar-plan-pill ${isFree(user.plan) ? "is-free" : "is-pro"}`}>
-                      {user.plan || "Free"}
-                    </span>
-                  )}
-                </div>
-                <div className="qp-sidebar-account-subtitle" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {user.plan || "Free"} plan - {countConnectedTargets(connectedAccounts)} channels
-                </div>
+                {(() => {
+                  const effectivePlanId = ownerEntitlements?.plan?.id || user.plan || "free";
+                  const effectivePlanLabel = ownerEntitlements?.plan?.name || user.plan || "Free";
+                  return (
+                    <>
+                      <div className="qp-sidebar-account-name" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {activeWorkspace && !activeWorkspace.is_personal
+                            ? user.name || user.email || "Team Member"
+                            : user.organization_name || user.name || "My Organization"}
+                        </span>
+                        <span className={`qp-sidebar-plan-pill ${isFree(effectivePlanId) ? "is-free" : "is-pro"}`}>
+                          {effectivePlanLabel}
+                        </span>
+                      </div>
+                      <div className="qp-sidebar-account-subtitle" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {capabilities?.review_only_access
+                          ? `${capabilities.role} access`
+                          : `${effectivePlanLabel} plan - ${countConnectedTargets(connectedAccounts)} channels`}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
               <HugeiconsIcon icon={ChevronDownIcon} size={14} strokeWidth={1.5} className="qp-sidebar-account-chevron" />
             </button>
@@ -1314,8 +1593,15 @@ function Sidebar({ onClose }) {
               <div className="qp-sidebar-account-menu">
                 {[
                   { to: "/dashboard/profile", label: "Profile", icon: <HugeiconsIcon icon={UserIcon} size={15} strokeWidth={1.5} /> },
-                  { to: "/dashboard", label: "Channels", icon: <HugeiconsIcon icon={Grid02Icon} size={15} strokeWidth={1.5} /> },
-                  { to: "/dashboard/billing", label: "Plans and Billing", icon: <HugeiconsIcon icon={CreditCardIcon} size={15} strokeWidth={1.5} /> },
+                  ...(capabilities?.can_manage_workspace
+                    ? [{ to: "/dashboard/settings", label: "Workspace & Team", icon: <Settings size={15} strokeWidth={1.6} /> }]
+                    : []),
+                  ...(capabilities?.can_connect
+                    ? [{ to: "/dashboard", label: "Channels", icon: <HugeiconsIcon icon={Grid02Icon} size={15} strokeWidth={1.5} /> }]
+                    : []),
+                  ...(capabilities?.can_manage_workspace
+                    ? [{ to: "/dashboard/billing", label: "Plans and Billing", icon: <HugeiconsIcon icon={CreditCardIcon} size={15} strokeWidth={1.5} /> }]
+                    : []),
                 ].map((item) => (
                   <Link
                     onClick={() => onClose && onClose()}
@@ -1334,7 +1620,7 @@ function Sidebar({ onClose }) {
                   <HugeiconsIcon icon={HelpCircleIcon} size={15} strokeWidth={1.5} />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Help & Support</span>
                 </a>
-                {isFree(user?.plan) && (
+                {capabilities?.can_manage_workspace && isFree(ownerEntitlements?.plan?.id || user?.plan) && (
                   <button
                     type="button"
                     onClick={() => { navigate("/dashboard/billing"); onClose && onClose(); }}
@@ -1394,10 +1680,150 @@ function Sidebar({ onClose }) {
               setShowFacebookModal(false);
               const token = localStorage.getItem("quickpost_token");
               if (!token) return;
-              const apiUrl = import.meta.env.VITE_API_URL || "";
-              window.location.href = `${apiUrl}/api/auth/facebook?token=${token}`;
+              window.location.href = buildOAuthUrl("facebook", token);
             }}
           />
+
+          {newWorkspaceOpen && (
+            <div
+              onClick={() => !creatingWorkspace && setNewWorkspaceOpen(false)}
+              style={{
+                position: "fixed",
+                inset: 0,
+                zIndex: 9999,
+                background: "rgba(17,17,17,0.5)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 16,
+              }}
+            >
+              <form
+                onClick={(e) => e.stopPropagation()}
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!newWorkspaceName.trim()) return;
+                  setCreatingWorkspace(true);
+                  setWorkspaceCreateError("");
+                  try {
+                    await createWorkspace({
+                      name: newWorkspaceName.trim(),
+                      color: newWorkspaceColor,
+                      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+                    });
+                    setNewWorkspaceName("");
+                    setNewWorkspaceOpen(false);
+                  } catch (err) {
+                    setWorkspaceCreateError(
+                      err?.response?.data?.message ||
+                        err?.response?.data?.error ||
+                        "Could not create workspace"
+                    );
+                  } finally {
+                    setCreatingWorkspace(false);
+                  }
+                }}
+                style={{
+                  width: "100%",
+                  maxWidth: 400,
+                  background: "#ffffff",
+                  borderRadius: 16,
+                  border: "1px solid #d3cec6",
+                  padding: 24,
+                  boxShadow: "0 20px 50px rgba(0,0,0,0.18)",
+                }}
+              >
+                <h3 style={{ fontSize: 16, fontWeight: 700, color: "#111111", margin: 0 }}>
+                  Create Client Workspace
+                </h3>
+                <p style={{ fontSize: 12, color: "#6f6960", margin: "4px 0 16px" }}>
+                  Isolate channels, schedule queue, analytics, inbox, and team roles per brand.
+                </p>
+
+                {workspaceCreateError && (
+                  <div style={{ marginBottom: 12, padding: "8px 10px", borderRadius: 8, background: "#fef2f2", color: "#b91c1c", fontSize: 12 }}>
+                    {workspaceCreateError}
+                  </div>
+                )}
+
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+                  Workspace Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newWorkspaceName}
+                  onChange={(e) => setNewWorkspaceName(e.target.value)}
+                  placeholder="Acme Client Brand"
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    padding: "9px 12px",
+                    borderRadius: 10,
+                    border: "1px solid #d3cec6",
+                    fontSize: 13,
+                    marginBottom: 14,
+                  }}
+                />
+
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+                  Accent Color
+                </label>
+                <div style={{ display: "flex", gap: 8, marginBottom: 18 }}>
+                  {["#ff5600", "#111111", "#2563eb", "#059669", "#7c3aed", "#db2777"].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setNewWorkspaceColor(c)}
+                      style={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: "50%",
+                        backgroundColor: c,
+                        border: newWorkspaceColor === c ? "2px solid #111111" : "2px solid transparent",
+                        cursor: "pointer",
+                      }}
+                    />
+                  ))}
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button
+                    type="button"
+                    disabled={creatingWorkspace}
+                    onClick={() => setNewWorkspaceOpen(false)}
+                    style={{
+                      padding: "8px 14px",
+                      borderRadius: 10,
+                      border: "1px solid #d3cec6",
+                      background: "#ffffff",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creatingWorkspace}
+                    style={{
+                      padding: "8px 16px",
+                      borderRadius: 10,
+                      border: "none",
+                      background: "#111111",
+                      color: "#ffffff",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {creatingWorkspace ? "Creating..." : "Create Workspace"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
 
           <AnimatePresence>
             {showChannelsPopover && (

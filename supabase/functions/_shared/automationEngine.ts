@@ -3121,13 +3121,30 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
         const contactName = senderProfile.fullName || senderProfile.username || `Instagram user ${contactSenderId}`;
         const contactAvatar = senderProfile.profilePictureUrl || null;
         const accountId = String(selectedAccount.instagram_business_account_id || selectedAccount.page_id || selectedAccount.id);
-        const lastText = outboundLog.content || payload.messageText || '';
+        const lastAction = getLoggableOutboundAction(responseActions);
+        let lastText = '';
+        if (lastAction?.type === 'template') {
+          const el = lastAction.elements?.[0];
+          lastText = [el?.title, el?.subtitle].map((v) => String(v || '').trim()).filter(Boolean).join(' — ') || (el?.image_url ? '📸 Card' : 'Interactive card');
+        } else if (lastAction?.type === 'image') {
+          lastText = '📸 Photo';
+        } else if (lastAction && 'text' in lastAction && typeof lastAction.text === 'string') {
+          lastText = lastAction.text.trim();
+        }
+        if (!lastText) {
+          lastText = (outboundLog.content && !outboundLog.content.trim().startsWith('{'))
+            ? outboundLog.content
+            : (payload.messageText || '');
+        }
+
+        const accountWorkspaceId = (selectedAccount as any).workspace_id ?? null;
 
         // 1. Upsert Conversation
         const { data: inboxConv } = await supabase
           .from("inbox_conversations")
           .upsert({
             user_id: automationOwnerUserId,
+            ...(accountWorkspaceId ? { workspace_id: accountWorkspaceId } : {}),
             platform: "instagram",
             account_id: accountId,
             account_name: selectedAccount.username || selectedAccount.instagram_username || "Instagram Account",
@@ -3153,6 +3170,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
           const inMsgId = payload.eventId || `inbound-${contactSenderId}-${Date.now()}`;
           await supabase.from("inbox_messages").upsert({
             user_id: automationOwnerUserId,
+            ...(accountWorkspaceId ? { workspace_id: accountWorkspaceId } : {}),
             conversation_id: inboxConv.id,
             platform: "instagram",
             account_id: accountId,
@@ -3177,6 +3195,7 @@ export const processAutomationEvent = async (payload: AutomationInput) => {
 
             await supabase.from("inbox_messages").upsert({
               user_id: automationOwnerUserId,
+              ...(accountWorkspaceId ? { workspace_id: accountWorkspaceId } : {}),
               conversation_id: inboxConv.id,
               platform: "instagram",
               account_id: accountId,

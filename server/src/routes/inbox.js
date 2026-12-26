@@ -2,17 +2,22 @@ import express from 'express';
 import crypto from 'crypto';
 import IORedis from 'ioredis';
 import { authenticateUser } from '../middleware/authenticateUser.js';
+import { requireWorkspaceEditor } from '../middleware/workspaceAuth.js';
 import supabase, { getTokensForUser } from '../services/supabase.js';
 import axios from 'axios';
 import { decryptToken as decryptTokenEncryption } from '../services/tokenEncryption.js';
 import { decryptToken as decryptInstaPilotToken } from '../services/instapilot.js';
 import googleOAuth from '../services/googleOAuth.js';
+import { replyToThreadsComment } from '../services/threads.js';
+import { replyToBlueskyPost } from '../services/bluesky.js';
+import blueskyAuth from '../services/blueskyAuth.js';
 import {
   listInboxConversations,
   listInboxMessages,
   markInboxConversationRead,
   persistInboxItems,
   persistInboxThreadMessages,
+  reconcileInboxItemsWithDb,
   recordInboxOutboundMessage,
 } from '../services/unifiedInbox.js';
 
@@ -555,8 +560,161 @@ export async function fetchInstagramComments(tokenRow) {
   }
 }
 
-export async function fetchBlueskyComments() {
-  return { status: 'ok', items: [] };
+const PUBLIC_BLUESKY_API = 'https://public.api.bsky.app/xrpc';
+
+function isBlueskySelfPost(post, myDid, myHandle) {
+  const authorDid = String(post?.author?.did || '');
+  const authorHandle = String(post?.author?.handle || '').toLowerCase().replace(/^@/, '');
+  return Boolean((myDid && authorDid === myDid) || (myHandle && authorHandle === myHandle));
+}
+
+function formatBlueskyReply(post, myDid, myHandle) {
+  const authorHandle = String(post?.author?.handle || '').replace(/^@/, '');
+  const authorName = post?.author?.displayName || authorHandle || 'Bluesky User';
+  const isSelf = isBlueskySelfPost(post, myDid, myHandle);
+  return {
+    id: post.uri,
+    authorName,
+    authorHandle: authorHandle ? `@${authorHandle}` : '',
+    authorAvatar: post?.author?.avatar || null,
+    text: post?.record?.text || '',
+    createdAt: post?.record?.createdAt || post?.indexedAt || null,
+    isSelf,
+  };
+}
+
+function flattenBlueskyBranch(node, myDid, myHandle, acc = []) {
+  if (node?.post?.uri) {
+    acc.push(formatBlueskyReply(node.post, myDid, myHandle));
+  }
+  if (Array.isArray(node?.replies)) {
+    for (const child of node.replies) {
+      flattenBlueskyBranch(child, myDid, myHandle, acc);
+    }
+  }
+  return acc;
+}
+
+function extractBlueskyPostThumbnail(post) {
+  const embed = post?.embed;
+  if (!embed) return null;
+  return (
+    embed?.images?.[0]?.thumb ||
+    embed?.media?.images?.[0]?.thumb ||
+    embed?.thumbnail ||
+    null
+  );
+}
+
+export async function fetchBlueskyComments(tokenRow) {
+  try {
+    const myDid = String(
+      tokenRow.bluesky_did ||
+      (String(tokenRow.account_id || '').startsWith('did:') ? tokenRow.account_id : '') ||
+      ''
+    );
+    const myHandle = String(tokenRow.bluesky_handle || tokenRow.username || '').toLowerCase().replace(/^@/, '');
+    const actor = myDid || myHandle || String(tokenRow.account_id || '');
+    if (!actor) return { status: 'error', error: 'Missing Bluesky account identifier', items: [] };
+
+    const accountLabel = myHandle ? `@${myHandle}` : (tokenRow.account_name || 'Bluesky Account');
+    const accountId = String(tokenRow.account_id || myDid || actor);
+
+    const feedRes = await externalApi.get(`${PUBLIC_BLUESKY_API}/app.bsky.feed.getAuthorFeed`, {
+      params: { actor, limit: 20 },
+    });
+
+    const postsWithReplies = (feedRes.data?.feed || [])
+      .filter((entry) => {
+        if (entry?.reason) return false; // skip reposts
+        const post = entry?.post;
+        if (!post?.uri || !(post.replyCount > 0)) return false;
+        if (myDid && post.author?.did && post.author.did !== myDid) return false;
+        return true;
+      })
+      .map((entry) => entry.post);
+
+    const itemsByUri = new Map();
+
+    await Promise.all(
+      postsWithReplies.map(async (post) => {
+        try {
+          const threadRes = await externalApi.get(`${PUBLIC_BLUESKY_API}/app.bsky.feed.getPostThread`, {
+            params: { uri: post.uri, depth: 6 },
+          });
+          const rootThread = threadRes.data?.thread;
+          const directBranches = Array.isArray(rootThread?.replies) ? rootThread.replies : [];
+          if (!directBranches.length) return;
+
+          // If this feed item was itself a reply, treat it as one conversation; otherwise one conversation per top-level comment
+          const branches = post.record?.reply ? [rootThread] : directBranches;
+
+          for (const branch of branches) {
+            const branchRoot = branch?.post;
+            if (!branchRoot?.uri) continue;
+
+            const formatted = flattenBlueskyBranch(branch, myDid, myHandle, []);
+            formatted.sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+
+            const firstInbound = formatted.find((r) => !r.isSelf);
+            if (!firstInbound) continue;
+
+            const latestMsg = formatted[formatted.length - 1];
+            const isReplied = latestMsg.isSelf || formatted.some((r) => r.isSelf);
+
+            itemsByUri.set(branchRoot.uri, {
+              id: `bluesky:${branchRoot.uri}`,
+              externalConversationId: branchRoot.uri,
+              platform: 'bluesky',
+              accountId,
+              accountName: accountLabel,
+              postId: post.uri,
+              postTitle: post.record?.text ? String(post.record.text).slice(0, 60) : 'Bluesky Post',
+              postThumbnail: extractBlueskyPostThumbnail(post),
+              commentId: branchRoot.uri,
+              topLevelCommentId: branchRoot.uri,
+              authorId: firstInbound.authorHandle || branchRoot.author?.did || null,
+              authorName: firstInbound.authorName,
+              authorAvatar: firstInbound.authorAvatar,
+              authorHandle: firstInbound.authorHandle,
+              text: latestMsg.text || branchRoot.record?.text || '',
+              createdAt: latestMsg.createdAt || branchRoot.record?.createdAt || branchRoot.indexedAt || post.indexedAt,
+              replied: isReplied,
+              starred: false,
+              unread: !isReplied,
+              replyCount: formatted.length,
+              replies: formatted,
+            });
+          }
+        } catch {}
+      })
+    );
+
+    const items = Array.from(itemsByUri.values());
+    items.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return { status: 'ok', items };
+  } catch (err) {
+    return { status: 'error', error: err.response?.data?.message || err.message, items: [] };
+  }
+}
+
+export async function fetchBlueskyConversation(tokenRow, conversationId) {
+  const myDid = String(
+    tokenRow.bluesky_did ||
+    (String(tokenRow.account_id || '').startsWith('did:') ? tokenRow.account_id : '') ||
+    ''
+  );
+  const myHandle = String(tokenRow.bluesky_handle || tokenRow.username || '').toLowerCase().replace(/^@/, '');
+
+  const threadRes = await externalApi.get(`${PUBLIC_BLUESKY_API}/app.bsky.feed.getPostThread`, {
+    params: { uri: conversationId, depth: 6 },
+  });
+  const rootNode = threadRes.data?.thread;
+  if (!rootNode?.post?.uri) return [];
+
+  const formatted = flattenBlueskyBranch(rootNode, myDid, myHandle, []);
+  formatted.sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+  return formatted;
 }
 
 export async function fetchMastodonComments(tokenRow) {
@@ -610,29 +768,146 @@ export async function fetchMastodonComments(tokenRow) {
   }
 }
 
+const FB_GRAPH_BASE = 'https://graph.facebook.com/v21.0';
+
+function formatFacebookCommentReply(comment, pageId, myUsername) {
+  const authorId = comment.from?.id ? String(comment.from.id) : '';
+  const authorName = comment.from?.name || (authorId && authorId === String(pageId) ? (myUsername || 'Page') : 'Facebook User');
+  const isSelf = Boolean(
+    (authorId && String(pageId) === authorId) ||
+    (myUsername && authorName.toLowerCase() === myUsername)
+  );
+  const imageUrl = comment.attachment?.media?.image?.src || null;
+  return {
+    id: comment.id,
+    authorName,
+    authorAvatar: isSelf ? null : (comment.from?.picture?.data?.url || null),
+    text: comment.message || '',
+    imageUrl,
+    createdAt: comment.created_time,
+    isSelf,
+  };
+}
+
+function flattenFacebookCommentReplies(rootComment, pageId, myUsername) {
+  const list = [formatFacebookCommentReply(rootComment, pageId, myUsername)];
+  for (const child of rootComment.comments?.data || []) {
+    list.push(formatFacebookCommentReply(child, pageId, myUsername));
+  }
+  list.sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+  return list;
+}
+
+export async function fetchFacebookCommentThread(tokenRow, commentId) {
+  const accessToken = safeDecrypt(tokenRow.access_token);
+  const pageId = tokenRow.page_id || tokenRow.account_id;
+  if (!accessToken || !pageId) throw new Error('Missing Facebook credentials');
+  const myUsername = String(tokenRow.username || tokenRow.account_name || '').toLowerCase();
+
+  const res = await externalApi.get(`${FB_GRAPH_BASE}/${commentId}`, {
+    params: {
+      fields: 'id,message,created_time,attachment,from{id,name,picture},comments.limit(50){id,message,created_time,attachment,from{id,name,picture}}',
+      access_token: accessToken,
+    },
+  });
+  if (!res.data?.id) return [];
+  return flattenFacebookCommentReplies(res.data, pageId, myUsername);
+}
+
 export async function fetchFacebookComments(tokenRow) {
   try {
     const accessToken = safeDecrypt(tokenRow.access_token);
     if (!accessToken) return { status: 'error', error: 'Missing access token', items: [] };
 
-    const graphBase = 'https://graph.facebook.com/v18.0';
     const pageId = tokenRow.page_id || tokenRow.account_id;
-    const myUsername = (tokenRow.username || tokenRow.account_name || '').toLowerCase();
+    const myUsername = String(tokenRow.username || tokenRow.account_name || '').toLowerCase();
+    const accountLabel = tokenRow.account_name || tokenRow.username || 'Facebook Page';
+    const items = [];
+    let commentsError = null;
+    let commentsSucceeded = false;
 
-    const convRes = await externalApi.get(`${graphBase}/${pageId}/conversations`, {
-      params: {
-        fields:
-          'id,updated_time,participants,messages.limit(20){id,created_time,from,to,message,attachments{id,image_data,file_url,mime_type,name,video_data,title,subtitle,link},shares}',
-        access_token: accessToken,
-        limit: 20,
-      },
-    });
+    // 1. Fetch Page post comments (requires pages_read_user_content + pages_read_engagement)
+    try {
+      const postsRes = await externalApi.get(`${FB_GRAPH_BASE}/${pageId}/published_posts`, {
+        params: {
+          fields: 'id,message,created_time,full_picture,permalink_url',
+          limit: 10,
+          access_token: accessToken,
+        },
+      });
+      const posts = postsRes.data?.data || [];
 
-    const conversations = convRes.data?.data || [];
-    const conversationItems = [];
+      if (posts.length === 0) {
+        commentsSucceeded = true;
+      } else {
+        await Promise.all(
+          posts.map(async (post) => {
+            try {
+              const cRes = await externalApi.get(`${FB_GRAPH_BASE}/${post.id}/comments`, {
+                params: {
+                  fields: 'id,message,created_time,attachment,from{id,name,picture},comments.limit(20){id,message,created_time,attachment,from{id,name,picture}}',
+                  limit: 25,
+                  access_token: accessToken,
+                },
+              });
+              commentsSucceeded = true;
+              for (const topComment of cRes.data?.data || []) {
+                const formatted = flattenFacebookCommentReplies(topComment, pageId, myUsername);
+                const firstInbound = formatted.find((r) => !r.isSelf);
+                if (!firstInbound) continue;
 
-    await Promise.all(
-      conversations.map(async (conv) => {
+                const latestMsg = formatted[formatted.length - 1];
+                const isReplied = latestMsg.isSelf || formatted.some((r) => r.isSelf);
+                items.push({
+                  id: `fb:${topComment.id}`,
+                  externalConversationId: topComment.id,
+                  threadType: 'post_comment',
+                  platform: 'facebook',
+                  accountId: String(pageId),
+                  accountName: accountLabel,
+                  postId: post.id,
+                  postTitle: post.message ? String(post.message).slice(0, 60) : 'Facebook Post',
+                  postThumbnail: post.full_picture || null,
+                  commentId: topComment.id,
+                  topLevelCommentId: topComment.id,
+                  authorName: firstInbound.authorName,
+                  authorAvatar: firstInbound.authorAvatar,
+                  authorHandle: firstInbound.authorName
+                    ? `@${firstInbound.authorName.replace(/\s+/g, '').toLowerCase()}`
+                    : '',
+                  text: latestMsg.text || (latestMsg.imageUrl ? '📸 Photo' : ''),
+                  createdAt: latestMsg.createdAt || topComment.created_time || post.created_time,
+                  replied: isReplied,
+                  starred: false,
+                  unread: !isReplied,
+                  replyCount: formatted.length,
+                  replies: formatted,
+                });
+              }
+            } catch (cErr) {
+              commentsError = cErr.response?.data?.error?.message || cErr.message;
+            }
+          })
+        );
+      }
+    } catch (postErr) {
+      commentsError = postErr.response?.data?.error?.message || postErr.message;
+    }
+
+    // 2. Optionally fetch Messenger DMs if pages_messaging happens to be granted; ignore missing pages_messaging when using Page comments only
+    let messengerError = null;
+    try {
+      const convRes = await externalApi.get(`${FB_GRAPH_BASE}/${pageId}/conversations`, {
+        params: {
+          fields:
+            'id,updated_time,participants,messages.limit(20){id,created_time,from,to,message,attachments{id,image_data,file_url,mime_type,name,video_data,title,subtitle,link},shares}',
+          access_token: accessToken,
+          limit: 20,
+        },
+      });
+
+      const conversations = convRes.data?.data || [];
+      conversations.forEach((conv) => {
         const messages = conv.messages?.data || [];
         const participants = conv.participants?.data || [];
         const otherUser =
@@ -645,13 +920,14 @@ export async function fetchFacebookComments(tokenRow) {
         const hasReplied =
           String(lastMessage.from?.id) === String(pageId) || (lastMessage.from?.name || '').toLowerCase() === myUsername;
 
-        conversationItems.push({
+        items.push({
           id: `fb:${conv.id}`,
           externalConversationId: otherUser.id || conv.id,
           replyRecipientId: otherUser.id || null,
+          threadType: 'direct_message',
           platform: 'facebook',
-          accountId: pageId,
-          accountName: tokenRow.account_name || 'Facebook Page',
+          accountId: String(pageId),
+          accountName: accountLabel,
           postId: null,
           postTitle: null,
           postThumbnail: null,
@@ -698,14 +974,194 @@ export async function fetchFacebookComments(tokenRow) {
             })
             .reverse(),
         });
-      })
-    );
+      });
+    } catch (msgErr) {
+      messengerError = msgErr.response?.data?.error?.message || msgErr.message;
+    }
 
-    conversationItems.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    return { status: 'ok', items: conversationItems };
+    if (!commentsSucceeded && items.length === 0 && commentsError) {
+      const needsCommentScope = /pages_read_user_content|pages_read_engagement|permission/i.test(commentsError);
+      return {
+        status: 'error',
+        error: needsCommentScope
+          ? 'Missing pages_read_user_content permission — reconnect your Facebook Page to view Page comments in Social Inbox.'
+          : commentsError,
+        items: [],
+      };
+    }
+
+    if (items.length === 0 && !commentsSucceeded && messengerError) {
+      return { status: 'error', error: messengerError, items: [] };
+    }
+
+    items.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return { status: 'ok', items };
   } catch (err) {
     return { status: 'error', error: err.response?.data?.error?.message || err.message, items: [] };
   }
+}
+
+const THREADS_GRAPH_BASE = 'https://graph.threads.net/v1.0';
+
+function formatThreadsReply(r, myUsername) {
+  const author = r.username || 'Threads User';
+  const isSelf = Boolean(myUsername && author.toLowerCase().replace(/^@/, '') === myUsername);
+  return {
+    id: r.id,
+    authorName: author,
+    authorAvatar: null,
+    text: r.text || '',
+    createdAt: r.timestamp,
+    isSelf,
+  };
+}
+
+export async function fetchThreadsComments(tokenRow) {
+  try {
+    const accessToken = safeDecrypt(tokenRow.access_token);
+    const accountId = tokenRow.account_id || 'me';
+    if (!accessToken) return { status: 'error', error: 'Missing access token', items: [] };
+
+    const myUsername = String(tokenRow.username || tokenRow.account_name || '').toLowerCase().replace(/^@/, '');
+    const accountLabel = myUsername ? `@${myUsername}` : (tokenRow.account_name || 'Threads Account');
+
+    const postsRes = await externalApi.get(`${THREADS_GRAPH_BASE}/${accountId}/threads`, {
+      params: {
+        fields: 'id,text,media_type,media_url,thumbnail_url,timestamp,permalink,is_reply',
+        limit: 10,
+        access_token: accessToken,
+      },
+    });
+
+    const posts = (postsRes.data?.data || []).filter((p) => !p.is_reply);
+    const items = [];
+    let lastReplyError = null;
+
+    await Promise.all(
+      posts.map(async (post) => {
+        try {
+          const repliesRes = await externalApi.get(`${THREADS_GRAPH_BASE}/${post.id}/replies`, {
+            params: {
+              fields: 'id,text,username,timestamp,permalink,has_replies,is_reply,hide_status,replied_to',
+              limit: 25,
+              access_token: accessToken,
+            },
+          });
+
+          const rawReplies = (repliesRes.data?.data || []).filter((r) => r.hide_status !== 'HIDDEN');
+          if (!rawReplies.length) return;
+
+          const byId = new Map(rawReplies.map((r) => [String(r.id), r]));
+          const findRootCommentId = (r) => {
+            let current = r;
+            const seen = new Set();
+            while (current?.replied_to?.id && String(current.replied_to.id) !== String(post.id)) {
+              const parentId = String(current.replied_to.id);
+              if (seen.has(parentId)) break;
+              seen.add(parentId);
+              const parent = byId.get(parentId);
+              if (!parent) break;
+              current = parent;
+            }
+            return String(current.id);
+          };
+
+          const groups = new Map();
+          for (const r of rawReplies) {
+            const rootId = findRootCommentId(r);
+            if (!groups.has(rootId)) groups.set(rootId, []);
+            groups.get(rootId).push(r);
+          }
+
+          for (const [rootId, groupReplies] of groups.entries()) {
+            groupReplies.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
+            const formatted = groupReplies.map((r) => formatThreadsReply(r, myUsername));
+            const firstInbound = formatted.find((r) => !r.isSelf);
+            if (!firstInbound) continue; // skip self-only thread chains
+
+            const latestMsg = formatted[formatted.length - 1];
+            const isReplied = formatted[formatted.length - 1].isSelf || formatted.some((r) => r.isSelf);
+            const rootRaw = byId.get(rootId) || groupReplies[0];
+
+            items.push({
+              id: `threads:${rootId}`,
+              externalConversationId: rootId,
+              platform: 'threads',
+              accountId: String(tokenRow.account_id || accountId),
+              accountName: accountLabel,
+              postId: post.id,
+              postTitle: post.text ? String(post.text).slice(0, 60) : 'Threads Post',
+              postThumbnail: post.thumbnail_url || post.media_url || null,
+              commentId: rootId,
+              topLevelCommentId: rootId,
+              authorName: firstInbound.authorName,
+              authorAvatar: null,
+              authorHandle: firstInbound.authorName ? `@${firstInbound.authorName.replace(/^@/, '')}` : '',
+              text: latestMsg.text || rootRaw.text || '',
+              createdAt: latestMsg.createdAt || rootRaw.timestamp || post.timestamp,
+              replied: isReplied,
+              starred: false,
+              unread: !isReplied,
+              replyCount: formatted.length,
+              replies: formatted,
+            });
+          }
+        } catch (err) {
+          lastReplyError = err.response?.data?.error?.message || err.message;
+        }
+      })
+    );
+
+    if (items.length === 0 && lastReplyError) {
+      const needsScope = /permission|threads_read_replies|oauth|capability/i.test(lastReplyError);
+      return {
+        status: 'error',
+        error: needsScope
+          ? 'Missing threads_read_replies permission — reconnect Threads to view replies in Social Inbox.'
+          : lastReplyError,
+        items: [],
+      };
+    }
+
+    items.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return { status: 'ok', items };
+  } catch (err) {
+    const msg = err.response?.data?.error?.message || err.message;
+    return { status: 'error', error: msg, items: [] };
+  }
+}
+
+export async function fetchThreadsConversation(tokenRow, conversationId) {
+  const accessToken = safeDecrypt(tokenRow.access_token);
+  if (!accessToken) throw new Error('Missing Threads credentials');
+  const myUsername = String(tokenRow.username || tokenRow.account_name || '').toLowerCase().replace(/^@/, '');
+
+  const [rootRes, convRes] = await Promise.allSettled([
+    externalApi.get(`${THREADS_GRAPH_BASE}/${conversationId}`, {
+      params: { fields: 'id,text,username,timestamp', access_token: accessToken },
+    }),
+    externalApi.get(`${THREADS_GRAPH_BASE}/${conversationId}/conversation`, {
+      params: { fields: 'id,text,username,timestamp,is_reply', reverse: true, access_token: accessToken },
+    }),
+  ]);
+
+  const seen = new Set();
+  const raw = [];
+  if (rootRes.status === 'fulfilled' && rootRes.value?.data?.id) {
+    seen.add(String(rootRes.value.data.id));
+    raw.push(rootRes.value.data);
+  }
+  if (convRes.status === 'fulfilled' && Array.isArray(convRes.value?.data?.data)) {
+    for (const item of convRes.value.data.data) {
+      if (item?.id && !seen.has(String(item.id))) {
+        seen.add(String(item.id));
+        raw.push(item);
+      }
+    }
+  }
+
+  raw.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
+  return raw.map((r) => formatThreadsReply(r, myUsername));
 }
 
 export async function fetchMetaThread(tokenRow, platform, conversationId) {
@@ -879,8 +1335,13 @@ export async function fetchMetaThread(tokenRow, platform, conversationId) {
 
 router.get('/inbox/stream', authenticateUser, async (req, res) => {
   try {
-    const userIds = [...new Set([req.user.userId, req.user.authUserId].filter(Boolean))];
-    const cacheKey = inboxCacheKey(userIds);
+    if (req.user.capabilities?.review_only_access) {
+      return res.status(403).json({ success: false, error: 'Social Inbox is hidden in review-only approver mode' });
+    }
+    const workspaceId = req.user.workspaceId || null;
+    const ownerId = req.user.workspaceOwnerId || req.user.userId;
+    const userIds = [...new Set([ownerId, req.user.userId, req.user.authUserId].filter(Boolean))];
+    const cacheKey = inboxCacheKey(workspaceId ? [`ws:${workspaceId}`] : userIds);
     const bypassCache = req.query.refresh === '1';
 
     if (!bypassCache) {
@@ -891,18 +1352,33 @@ router.get('/inbox/stream', authenticateUser, async (req, res) => {
       }
     }
 
-    const { data: tokenRows, error: tokenError } = await supabase
+    let tokenQuery = supabase
       .from('social_tokens')
-      .select('id,user_id,provider,account_id,account_name,page_id,username,access_token')
-      .in('user_id', userIds);
+      .select('id,user_id,provider,account_id,account_name,page_id,username,bluesky_did,bluesky_handle,access_token,refresh_token');
+    tokenQuery = workspaceId ? tokenQuery.eq('workspace_id', workspaceId) : tokenQuery.in('user_id', userIds);
+    let { data: tokenRows, error: tokenError } = await tokenQuery;
+    if (tokenError && workspaceId && /workspace_id/i.test(tokenError.message || '')) {
+      ({ data: tokenRows, error: tokenError } = await supabase
+        .from('social_tokens')
+        .select('id,user_id,provider,account_id,account_name,page_id,username,bluesky_did,bluesky_handle,access_token,refresh_token')
+        .in('user_id', userIds));
+    }
 
     if (tokenError) throw new Error(`Failed to query social_tokens: ${tokenError.message}`);
 
-    const { data: igAccounts } = await supabase
+    let igQuery = supabase
       .from('instagram_accounts')
       .select('*')
-      .in('user_id', userIds)
       .eq('is_connected', true);
+    igQuery = workspaceId ? igQuery.eq('workspace_id', workspaceId) : igQuery.in('user_id', userIds);
+    let { data: igAccounts, error: igError } = await igQuery;
+    if (igError && workspaceId && /workspace_id/i.test(igError.message || '')) {
+      ({ data: igAccounts } = await supabase
+        .from('instagram_accounts')
+        .select('*')
+        .in('user_id', userIds)
+        .eq('is_connected', true));
+    }
 
     const connectedMap = {};
     (tokenRows || []).forEach((row) => {
@@ -928,6 +1404,7 @@ router.get('/inbox/stream', authenticateUser, async (req, res) => {
     const platformStatuses = {
       instagram: { connected: Boolean(connectedMap['instagram']?.length), status: 'idle' },
       facebook: { connected: Boolean(connectedMap['facebook']?.length), status: 'idle' },
+      threads: { connected: Boolean(connectedMap['threads']?.length), status: 'idle' },
       youtube: { connected: Boolean(connectedMap['youtube']?.length || connectedMap['google']?.length), status: 'idle' },
       mastodon: { connected: Boolean(connectedMap['mastodon']?.length), status: 'idle' },
       bluesky: { connected: Boolean(connectedMap['bluesky']?.length), status: 'idle' },
@@ -947,6 +1424,10 @@ router.get('/inbox/stream', authenticateUser, async (req, res) => {
     (connectedMap['facebook'] || []).forEach((t) => {
       fetchPromises.push(fetchFacebookComments(t));
       promiseMeta.push('facebook');
+    });
+    (connectedMap['threads'] || []).forEach((t) => {
+      fetchPromises.push(fetchThreadsComments(t));
+      promiseMeta.push('threads');
     });
     (connectedMap['bluesky'] || []).forEach((t) => {
       fetchPromises.push(fetchBlueskyComments(t));
@@ -981,6 +1462,7 @@ router.get('/inbox/stream', authenticateUser, async (req, res) => {
     });
     allItems = Array.from(uniqueItemsMap.values());
     allItems.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    allItems = await reconcileInboxItemsWithDb(ownerId, allItems);
 
     const payload = {
       success: true,
@@ -988,6 +1470,12 @@ router.get('/inbox/stream', authenticateUser, async (req, res) => {
       platformStatuses,
       items: allItems,
     };
+
+    if (allItems.length > 0) {
+      void persistInboxItems(ownerId, allItems)
+        .then(() => invalidateConversationCache(ownerId))
+        .catch(() => {});
+    }
 
     await writeInboxCache(cacheKey, payload);
     res.setHeader('X-Inbox-Cache', 'MISS');
@@ -999,14 +1487,18 @@ router.get('/inbox/stream', authenticateUser, async (req, res) => {
 
 router.get('/inbox/conversations', authenticateUser, async (req, res) => {
   try {
-    const cacheKey = conversationsCacheKey(req.user.userId, req.query);
+    if (req.user.capabilities?.review_only_access) {
+      return res.status(403).json({ success: false, error: 'Social Inbox is hidden in review-only approver mode' });
+    }
+    const inboxTenantId = req.user.workspaceOwnerId || req.user.userId;
+    const cacheKey = conversationsCacheKey(inboxTenantId, req.query);
     const cached = await readInboxCache(cacheKey);
     if (cached) {
       res.setHeader('X-Inbox-Cache', 'HIT');
       return res.json({ success: true, ...cached });
     }
 
-    const result = await listInboxConversations(req.user.userId, req.query);
+    const result = await listInboxConversations(inboxTenantId, req.query);
     await writeInboxCache(cacheKey, result, CONV_CACHE_TTL_SECONDS);
     res.setHeader('X-Inbox-Cache', 'MISS');
     return res.json({ success: true, ...result });
@@ -1021,14 +1513,18 @@ router.get('/inbox/conversations', authenticateUser, async (req, res) => {
 
 router.get('/inbox/conversations/:id/messages', authenticateUser, async (req, res) => {
   try {
-    const cacheKey = threadCacheKey(req.user.userId, req.params.id, req.query);
+    if (req.user.capabilities?.review_only_access) {
+      return res.status(403).json({ success: false, error: 'Social Inbox is hidden in review-only approver mode' });
+    }
+    const inboxTenantId = req.user.workspaceOwnerId || req.user.userId;
+    const cacheKey = threadCacheKey(inboxTenantId, req.params.id, req.query);
     const cached = await readInboxCache(cacheKey);
     if (cached) {
       res.setHeader('X-Inbox-Cache', 'HIT');
       return res.json({ success: true, ...cached });
     }
 
-    const result = await listInboxMessages(req.user.userId, req.params.id, req.query);
+    const result = await listInboxMessages(inboxTenantId, req.params.id, req.query);
     await writeInboxCache(cacheKey, result, THREAD_CACHE_TTL_SECONDS);
     res.setHeader('X-Inbox-Cache', 'MISS');
     return res.json({ success: true, ...result });
@@ -1043,8 +1539,10 @@ router.get('/inbox/conversations/:id/messages', authenticateUser, async (req, re
 
 const handleMarkRead = async (req, res) => {
   try {
-    const conversation = await markInboxConversationRead(req.user.userId, req.params.id);
-    await invalidateConversationCache(req.user.userId, req.params.id);
+    const inboxTenantId = req.user.workspaceOwnerId || req.user.userId;
+    const conversation = await markInboxConversationRead(inboxTenantId, req.params.id);
+    const userIds = [...new Set([inboxTenantId, req.user.userId, req.user.authUserId, req.user.id].filter(Boolean))];
+    await invalidateInboxCache(userIds);
     return res.json({ success: true, conversation });
   } catch {
     return res.status(500).json({ success: false, error: 'Failed to mark conversation as read' });
@@ -1059,17 +1557,20 @@ const handleThreadFetch = async (req, res) => {
     const platform = req.params.platform || req.query.platform;
     const conversationId = req.params.conversationId || req.query.conversationId;
     const accountId = req.query.accountId;
-    const userIds = [...new Set([req.user.userId, req.user.authUserId].filter(Boolean))];
+    const inboxTenantId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
+    const userIds = [...new Set([inboxTenantId, req.user.userId, req.user.authUserId].filter(Boolean))];
 
     if (!platform || !conversationId) {
       return res.status(400).json({ success: false, error: 'Missing platform or conversationId' });
     }
 
     if (platform === 'instagram') {
-      const [{ data: igAccounts }, { data: tokenRows }] = await Promise.all([
-        supabase.from('instagram_accounts').select('*').in('user_id', userIds),
-        supabase.from('social_tokens').select('id,user_id,provider,account_id,account_name,page_id,username,access_token').in('user_id', userIds).eq('provider', 'instagram'),
-      ]);
+      let igQ = supabase.from('instagram_accounts').select('*');
+      igQ = workspaceId ? igQ.eq('workspace_id', workspaceId) : igQ.in('user_id', userIds);
+      let tokQ = supabase.from('social_tokens').select('id,user_id,provider,account_id,account_name,page_id,username,access_token').eq('provider', 'instagram');
+      tokQ = workspaceId ? tokQ.eq('workspace_id', workspaceId) : tokQ.in('user_id', userIds);
+      const [{ data: igAccounts }, { data: tokenRows }] = await Promise.all([igQ, tokQ]);
 
       const candidateAccounts = [
         ...(igAccounts || []).map((a) => ({
@@ -1122,19 +1623,79 @@ const handleThreadFetch = async (req, res) => {
     }
 
     if (platform === 'facebook') {
-      const { data: fbAccounts } = await supabase
+      let fbQ = supabase
         .from('social_tokens')
         .select('id,user_id,provider,account_id,account_name,page_id,username,access_token')
-        .in('user_id', userIds)
-        .eq('provider', 'facebook')
-        .limit(1);
+        .eq('provider', 'facebook');
+      fbQ = workspaceId ? fbQ.eq('workspace_id', workspaceId) : fbQ.in('user_id', userIds);
+      const { data: fbAccounts } = await fbQ;
 
       if (!fbAccounts?.length) {
         return res.status(404).json({ success: false, error: 'No connected Facebook account found' });
       }
 
-      const replies = await fetchMetaThread(fbAccounts[0], 'facebook', conversationId);
-      void persistInboxThreadMessages(req.user.userId, 'facebook', fbAccounts[0].page_id || fbAccounts[0].account_id, conversationId, replies).catch(() => {});
+      const targetFb =
+        fbAccounts.find(
+          (a) => accountId && (String(a.page_id) === String(accountId) || String(a.account_id) === String(accountId))
+        ) || fbAccounts[0];
+
+      let replies = [];
+      if (!/^t_/i.test(conversationId)) {
+        try {
+          replies = await fetchFacebookCommentThread(targetFb, conversationId);
+        } catch {}
+      }
+      if (!replies.length) {
+        replies = await fetchMetaThread(targetFb, 'facebook', conversationId);
+      }
+      void persistInboxThreadMessages(req.user.userId, 'facebook', targetFb.page_id || targetFb.account_id, conversationId, replies).catch(() => {});
+      return res.json({ success: true, replies });
+    }
+
+    if (platform === 'threads') {
+      let thQ = supabase
+        .from('social_tokens')
+        .select('id,user_id,provider,account_id,account_name,username,access_token')
+        .eq('provider', 'threads');
+      thQ = workspaceId ? thQ.eq('workspace_id', workspaceId) : thQ.in('user_id', userIds);
+      const { data: threadsAccounts } = await thQ;
+
+      if (!threadsAccounts?.length) {
+        return res.status(404).json({ success: false, error: 'No connected Threads account found' });
+      }
+
+      const targetAcc =
+        threadsAccounts.find((a) => accountId && String(a.account_id) === String(accountId)) ||
+        threadsAccounts[0];
+      const replies = await fetchThreadsConversation(targetAcc, conversationId);
+      void persistInboxThreadMessages(req.user.userId, 'threads', targetAcc.account_id, conversationId, replies).catch(() => {});
+      return res.json({ success: true, replies });
+    }
+
+    if (platform === 'bluesky') {
+      let bsQ = supabase
+        .from('social_tokens')
+        .select('id,user_id,provider,account_id,account_name,username,bluesky_did,bluesky_handle,access_token')
+        .eq('provider', 'bluesky');
+      bsQ = workspaceId ? bsQ.eq('workspace_id', workspaceId) : bsQ.in('user_id', userIds);
+      const { data: bskyAccounts } = await bsQ;
+
+      if (!bskyAccounts?.length) {
+        return res.status(404).json({ success: false, error: 'No connected Bluesky account found' });
+      }
+
+      const targetAcc =
+        bskyAccounts.find(
+          (a) => accountId && (String(a.account_id) === String(accountId) || String(a.bluesky_did) === String(accountId))
+        ) || bskyAccounts[0];
+      const replies = await fetchBlueskyConversation(targetAcc, conversationId);
+      void persistInboxThreadMessages(
+        req.user.userId,
+        'bluesky',
+        targetAcc.account_id || targetAcc.bluesky_did,
+        conversationId,
+        replies
+      ).catch(() => {});
       return res.json({ success: true, replies });
     }
 
@@ -1177,17 +1738,22 @@ router.get('/inbox/avatar-proxy', async (req, res) => {
   }
 });
 
-router.post('/inbox/reply', authenticateUser, async (req, res) => {
+router.post('/inbox/reply', authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
-    const { platform, accountId, commentId, text, recipientId: requestedRecipientId } = req.body || {};
+    const { platform, accountId, commentId, text, recipientId: requestedRecipientId, postId } = req.body || {};
 
     if (!platform || !commentId || !text || !text.trim()) {
       return res.status(400).json({ success: false, error: 'INVALID_PAYLOAD', message: 'Missing required parameters (platform, commentId, text)' });
     }
 
-    const userIds = [...new Set([req.user.userId, req.user.authUserId, req.user.id].filter(Boolean))];
+    const workspaceId = req.user.workspaceId || null;
+    const ownerId = req.user.workspaceOwnerId || req.user.userId;
+    const userIds = [...new Set([ownerId, req.user.userId, req.user.authUserId, req.user.id].filter(Boolean))];
     let accessToken = null;
+    let refreshToken = null;
     let instanceUrl = null;
+    let resolvedAccountId = accountId || null;
+    let matchedTokenRow = null;
 
     if (platform === 'instagram') {
       const { data: igAccs } = await supabase.from('instagram_accounts').select('*').in('user_id', userIds);
@@ -1209,18 +1775,28 @@ router.post('/inbox/reply', authenticateUser, async (req, res) => {
         if (sTokens && sTokens.length > 0) accessToken = safeDecrypt(sTokens[0].access_token);
       }
     } else {
-      const { data: sTokens } = await supabase.from('social_tokens').select('access_token,provider,instance_url,account_id,page_id').in('user_id', userIds);
+      const { data: sTokens } = await supabase
+        .from('social_tokens')
+        .select('id,user_id,access_token,refresh_token,provider,instance_url,account_id,page_id,bluesky_did,bluesky_handle,username')
+        .in('user_id', userIds);
       const targetLower = String(platform).toLowerCase();
       const matchedRow = (sTokens || []).find((r) => {
         const p = String(r.provider || '').toLowerCase();
         const matchesPlatform = targetLower === 'youtube' ? p === 'youtube' || p === 'google' : p === targetLower;
         if (!matchesPlatform) return false;
-        return accountId ? String(r.account_id) === String(accountId) || String(r.page_id) === String(accountId) : true;
+        return accountId
+          ? String(r.account_id) === String(accountId) ||
+            String(r.page_id) === String(accountId) ||
+            String(r.bluesky_did) === String(accountId)
+          : true;
       });
 
       if (matchedRow) {
+        matchedTokenRow = matchedRow;
         accessToken = safeDecrypt(matchedRow.access_token);
+        refreshToken = safeDecrypt(matchedRow.refresh_token);
         instanceUrl = matchedRow.instance_url;
+        resolvedAccountId = matchedRow.bluesky_did || matchedRow.account_id || resolvedAccountId;
       }
     }
 
@@ -1228,7 +1804,7 @@ router.post('/inbox/reply', authenticateUser, async (req, res) => {
       const targetLower = String(platform).toLowerCase();
       for (const uid of userIds) {
         try {
-          const userTokens = await getTokensForUser(uid);
+          const userTokens = await getTokensForUser(uid, req.user.workspaceId || null);
           const tokObj = userTokens?.[targetLower] || userTokens?.google || userTokens?.youtube;
           if (tokObj) {
             accessToken = safeDecrypt(tokObj.accessToken || tokObj.access_token || tokObj);
@@ -1254,7 +1830,7 @@ router.post('/inbox/reply', authenticateUser, async (req, res) => {
 
     if (platform === 'youtube') {
       try {
-        const freshYtToken = await googleOAuth.getValidAccessToken(req.user.userId, accountId);
+        const freshYtToken = await googleOAuth.getValidAccessToken(ownerId, accountId, req.user.workspaceId || null);
         if (freshYtToken) rawTokenStr = freshYtToken;
       } catch {}
       await axios.post('https://www.googleapis.com/youtube/v3/comments', {
@@ -1317,16 +1893,47 @@ router.post('/inbox/reply', authenticateUser, async (req, res) => {
         return res.status(400).json({ success: false, message: err.response?.data?.error?.message || err.message });
       }
     } else if (platform === 'facebook') {
-      const graphBase = 'https://graph.facebook.com/v18.0';
-      const resp = await axios.post(`${graphBase}/${commentId}/messages`, { message: text }, { params: { access_token: rawTokenStr } });
-      replyId = resp.data?.message_id || resp.data?.id || replyId;
+      const isPageComment = Boolean(postId) || !/^t_/i.test(String(commentId));
+      const endpoint = isPageComment ? `${commentId}/comments` : `${commentId}/messages`;
+      const resp = await axios.post(`${FB_GRAPH_BASE}/${endpoint}`, { message: text }, { params: { access_token: rawTokenStr } });
+      replyId = resp.data?.id || resp.data?.message_id || replyId;
     } else if (platform === 'mastodon') {
       const mUrl = instanceUrl || 'https://mastodon.social';
       const mRes = await axios.post(`${mUrl}/api/v1/statuses`, { status: text, in_reply_to_id: commentId }, { headers: { Authorization: `Bearer ${rawTokenStr}` } });
       replyId = mRes.data?.id || replyId;
+    } else if (platform === 'threads') {
+      const thRes = await replyToThreadsComment(rawTokenStr, resolvedAccountId || 'me', commentId, text.trim());
+      replyId = thRes?.postId || replyId;
+    } else if (platform === 'bluesky') {
+      const bskyDid = matchedTokenRow?.bluesky_did || resolvedAccountId;
+      let bskyRes;
+      try {
+        bskyRes = await replyToBlueskyPost(rawTokenStr, bskyDid, commentId, text.trim());
+      } catch (bskyErr) {
+        const errCode = bskyErr?.response?.data?.error || '';
+        const errMsg = bskyErr?.response?.data?.message || bskyErr.message || '';
+        const shouldRefresh =
+          Boolean(refreshToken) &&
+          (bskyErr?.response?.status === 400 ||
+            bskyErr?.response?.status === 401 ||
+            /expired|invalid.*token|ExpiredToken/i.test(`${errCode} ${errMsg}`));
+
+        if (!shouldRefresh) throw bskyErr;
+
+        const refreshed = await blueskyAuth.refreshSession(refreshToken);
+        rawTokenStr = refreshed.accessJwt;
+        await blueskyAuth.storeCredentials(matchedTokenRow?.user_id || req.user.userId, {
+          accessJwt: refreshed.accessJwt,
+          refreshJwt: refreshed.refreshJwt,
+          did: refreshed.did || bskyDid,
+          handle: refreshed.handle || matchedTokenRow?.bluesky_handle || matchedTokenRow?.username,
+        });
+        bskyRes = await replyToBlueskyPost(rawTokenStr, refreshed.did || bskyDid, commentId, text.trim());
+      }
+      replyId = bskyRes?.uri || replyId;
     }
 
-    await recordInboxOutboundMessage(req.user.userId, {
+    await recordInboxOutboundMessage(ownerId, {
       platform,
       accountId,
       conversationId: commentId,

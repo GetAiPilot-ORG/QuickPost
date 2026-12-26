@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Briefcase, Link, ArrowRight, ShieldCheck } from 'lucide-react';
 import PlatformSetupModalLayout from './platforms/PlatformSetupModalLayout';
+import { buildOAuthUrl } from '../utils/apiClient';
 
 export default function LinkedInConnectModal({ isOpen, onClose }) {
   const [isLoading, setIsLoading] = useState(false);
@@ -8,9 +9,8 @@ export default function LinkedInConnectModal({ isOpen, onClose }) {
   const handleConnect = () => {
     setIsLoading(true);
     const token = localStorage.getItem('quickpost_token');
-    const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000';
     // Redirect to LinkedIn OAuth flow
-    window.location.href = `${apiUrl}/api/auth/linkedin?token=${token}`;
+    window.location.href = buildOAuthUrl('linkedin', token);
   };
 
   const footer = (

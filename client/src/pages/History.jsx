@@ -31,6 +31,13 @@ function History() {
 
   useEffect(() => {
     fetchHistory();
+    const handleWorkspaceChanged = () => {
+      fetchHistory();
+    };
+    window.addEventListener("qp:workspace-changed", handleWorkspaceChanged);
+    return () => {
+      window.removeEventListener("qp:workspace-changed", handleWorkspaceChanged);
+    };
   }, []);
 
   const fetchHistory = async () => {

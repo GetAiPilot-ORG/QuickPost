@@ -5,10 +5,16 @@ import supabase from './supabase.js';
 const THREADS_GRAPH_URL = 'https://graph.threads.net/v1.0';
 const THREADS_AUTH_URL = 'https://www.threads.net/oauth/authorize';
 
-const THREADS_SCOPES = [
-  'threads_basic',
-  'threads_content_publish'
-];
+const THREADS_SCOPES = (
+  process.env.THREADS_SCOPES
+    ? process.env.THREADS_SCOPES.split(',').map((s) => s.trim()).filter(Boolean)
+    : [
+        'threads_basic',
+        'threads_content_publish',
+        'threads_read_replies',
+        'threads_manage_replies',
+      ]
+);
 
 function base64urlEncode(obj) {
   return Buffer.from(JSON.stringify(obj)).toString('base64url');
@@ -137,9 +143,6 @@ class ThreadsOAuth {
       }
 
       console.log('✅ Threads tokens stored in database');
-      return data;
-
-      if (error) throw error;
       return data;
     } catch (error) {
       console.error('❌ Error storing Threads tokens:', error);

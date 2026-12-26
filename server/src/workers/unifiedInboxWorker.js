@@ -7,6 +7,7 @@ import {
   fetchFacebookComments,
   fetchInstagramComments,
   fetchMastodonComments,
+  fetchThreadsComments,
   fetchYouTubeComments,
 } from '../routes/inbox.js';
 
@@ -19,6 +20,7 @@ const webhookSubscriptionCredentials = new Set();
 const adapters = {
   instagram: fetchInstagramComments,
   facebook: fetchFacebookComments,
+  threads: fetchThreadsComments,
   youtube: fetchYouTubeComments,
   google: fetchYouTubeComments,
   bluesky: fetchBlueskyComments,
@@ -32,11 +34,11 @@ function accountId(row) {
 function isMetaTokenExpired(row) {
   const provider = String(row.provider || '').toLowerCase();
   const expiry = row.token_expiry || row.expires_at || row.token_expires_at;
-  return ['instagram', 'facebook'].includes(provider) && expiry && Date.parse(expiry) <= Date.now();
+  return ['instagram', 'facebook', 'threads'].includes(provider) && expiry && Date.parse(expiry) <= Date.now();
 }
 
 function isAuthorizationError(message) {
-  return /session has expired|session has been invalidated|requires .*manage_messages|requires permission|insufficient authentication scopes|unsupported request - method type/i.test(String(message || ''));
+  return /session has expired|session has been invalidated|requires .*manage_messages|threads_read_replies|requires permission|insufficient authentication scopes|unsupported request - method type/i.test(String(message || ''));
 }
 
 function shouldCoolDown(row, state) {

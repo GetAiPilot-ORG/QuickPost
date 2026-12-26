@@ -163,6 +163,8 @@ export async function processBroadcastJob(broadcastId) {
   const {
     id,
     user_id,
+    workspace_id,
+    approval_status,
     caption,
     media_url,
     media_urls,
@@ -170,6 +172,27 @@ export async function processBroadcastJob(broadcastId) {
     media_type,
     attempt_count = 1,
   } = post;
+
+  if (workspace_id) {
+    try {
+      const { data: ws } = await supabase
+        .from('workspaces')
+        .select('require_client_review')
+        .eq('id', workspace_id)
+        .maybeSingle();
+      if (
+        (ws?.require_client_review && approval_status !== 'approved') ||
+        ['pending', 'changes_requested'].includes(approval_status)
+      ) {
+        await setStatus(id, 'scheduled', {
+          processing_started_at: null,
+          last_error: 'Waiting for client approval before publishing',
+        });
+        log('warn', id, 'Deferred publish because client approval is required');
+        return;
+      }
+    } catch {}
+  }
 
   const currentAttempt = Math.max(Number(attempt_count) || 1, 1);
   const channels = pendingBroadcastChannels(post);
@@ -209,7 +232,7 @@ export async function processBroadcastJob(broadcastId) {
       resolvedMediaUrls,
       processingFilePaths,
       channels,
-      platform_data,
+      { ...(platform_data || {}), ...(workspace_id ? { workspaceId: workspace_id } : {}) },
       media_type
     );
 

@@ -1,16 +1,33 @@
 import { default as supabase } from "./supabase.js";
 import { findFullScheduledChannel } from '../config/queuePolicy.js';
 
-export async function assertScheduledQueueCapacity(userId, channels, perChannelLimit) {
+function isMissingWorkspaceColumn(error) {
+  return /workspace_id|approval_status|review_version|created_by_user_id/i.test(String(error?.message || '')) &&
+    (error?.code === '42703' || /does not exist|schema cache/i.test(String(error?.message || '')));
+}
+
+function applyTenantScope(query, userId, workspaceId = null) {
+  return workspaceId ? query.eq('workspace_id', workspaceId) : query.eq('user_id', userId);
+}
+
+export async function assertScheduledQueueCapacity(userId, channels, perChannelLimit, workspaceId = null) {
   if (!Number.isFinite(perChannelLimit) || perChannelLimit >= 1_000_000) return;
   const requestedChannels = [...new Set((channels || []).map(String).filter(Boolean))];
   if (requestedChannels.length === 0) throw new Error('Select at least one channel');
 
-  const { data, error } = await supabase
+  let query = supabase
     .from('broadcasts')
     .select('selected_channels')
-    .eq('user_id', userId)
     .in('status', ['scheduled', 'queued', 'processing']);
+  query = applyTenantScope(query, userId, workspaceId);
+  let { data, error } = await query;
+  if (error && workspaceId && isMissingWorkspaceColumn(error)) {
+    ({ data, error } = await supabase
+      .from('broadcasts')
+      .select('selected_channels')
+      .eq('user_id', userId)
+      .in('status', ['scheduled', 'queued', 'processing']));
+  }
   if (error) throw new Error(`Failed to check scheduled queue capacity: ${error.message}`);
 
   const fullChannel = findFullScheduledChannel(
@@ -39,8 +56,12 @@ export async function saveBroadcast(
   platformData = {},
   status = "sent",
   scheduledFor = null,
+  workspaceOptions = {},
 ) {
   try {
+    const workspaceId = workspaceOptions?.workspaceId || platformData?.workspaceId || null;
+    const createdByUserId = workspaceOptions?.createdByUserId || platformData?.createdByUserId || userId;
+    const approvalStatus = workspaceOptions?.approvalStatus || platformData?.approvalStatus || 'none';
     const thumbnailUrl = results.thumbnailUrl || null;
     // Handle both single string and array for filenames
     const filenames = Array.isArray(mediaFilenames)
@@ -52,6 +73,10 @@ export async function saveBroadcast(
 
     const broadcastData = {
       user_id: userId,
+      ...(workspaceId ? { workspace_id: workspaceId } : {}),
+      created_by_user_id: createdByUserId,
+      approval_status: approvalStatus,
+      review_version: 1,
       caption: caption,
       video_filename: filenames[0] || null, // Primary file
       status: status,
@@ -124,10 +149,18 @@ export async function saveBroadcast(
       x_error: results.x?.error || null,
     };
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from("broadcasts")
       .insert([broadcastData])
       .select();
+
+    if (error && isMissingWorkspaceColumn(error)) {
+      const { workspace_id: _w, created_by_user_id: _c, approval_status: _a, review_version: _r, ...legacyData } = broadcastData;
+      ({ data, error } = await supabase
+        .from("broadcasts")
+        .insert([legacyData])
+        .select());
+    }
 
     if (error) {
       console.error(
@@ -248,23 +281,28 @@ export async function checkpointBroadcastChannels(broadcastId, channelResults = 
 /**
  * Get broadcasts for a user
  */
-export async function getBroadcasts(userId, status = null, historyDays = null) {
+export async function getBroadcasts(userId, status = null, historyDays = null, workspaceId = null) {
   try {
-    let query = supabase
-      .from("broadcasts")
-      .select("*")
-      .eq("user_id", userId)
-      .order("created_at", { ascending: false });
+    const buildQuery = (useWorkspace) => {
+      let query = supabase
+        .from("broadcasts")
+        .select("*")
+        .order("created_at", { ascending: false });
+      query = useWorkspace && workspaceId ? query.eq("workspace_id", workspaceId) : query.eq("user_id", userId);
+      if (status) {
+        query = query.eq("status", status);
+      }
+      if (Number.isFinite(historyDays)) {
+        const cutoff = new Date(Date.now() - historyDays * 24 * 60 * 60 * 1000).toISOString();
+        query = query.gte("created_at", cutoff);
+      }
+      return query;
+    };
 
-    if (status) {
-      query = query.eq("status", status);
+    let { data, error } = await buildQuery(Boolean(workspaceId));
+    if (error && workspaceId && isMissingWorkspaceColumn(error)) {
+      ({ data, error } = await buildQuery(false));
     }
-    if (Number.isFinite(historyDays)) {
-      const cutoff = new Date(Date.now() - historyDays * 24 * 60 * 60 * 1000).toISOString();
-      query = query.gte("created_at", cutoff);
-    }
-
-    const { data, error } = await query;
 
     if (error) {
       console.error("Error fetching broadcasts:", error);
@@ -339,31 +377,32 @@ export async function deleteBroadcast(broadcastId) {
  * Cancel a scheduled broadcast.
  * Only works if status is 'scheduled' (not yet processing or sent).
  */
-export async function cancelBroadcast(broadcastId, userId) {
+export async function cancelBroadcast(broadcastId, userId, workspaceId = null) {
   try {
     // First verify ownership and current status
-    const { data: post, error: fetchErr } = await supabase
+    let fetchQuery = supabase
       .from('broadcasts')
-      .select('id, status, user_id')
-      .eq('id', broadcastId)
-      .eq('user_id', userId)
-      .single();
+      .select('id, status, user_id, workspace_id')
+      .eq('id', broadcastId);
+    fetchQuery = applyTenantScope(fetchQuery, userId, workspaceId);
+    const { data: post, error: fetchErr } = await fetchQuery.single();
 
     if (fetchErr || !post) throw new Error('Broadcast not found or access denied');
 
-    if (!['scheduled', 'failed'].includes(post.status)) {
-      throw new Error(`Cannot cancel a post with status '${post.status}'. Only scheduled or failed posts can be cancelled.`);
+    if (!['scheduled', 'failed', 'draft'].includes(post.status)) {
+      throw new Error(`Cannot cancel a post with status '${post.status}'. Only draft, scheduled or failed posts can be cancelled.`);
     }
 
-    const { data, error } = await supabase
+    let updateQuery = supabase
       .from('broadcasts')
       .update({
         status: 'cancelled',
         cancelled_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       })
-      .eq('id', broadcastId)
-      .eq('user_id', userId)
+      .eq('id', broadcastId);
+    updateQuery = applyTenantScope(updateQuery, userId, workspaceId);
+    const { data, error } = await updateQuery
       .select()
       .single();
 
@@ -380,18 +419,18 @@ export async function cancelBroadcast(broadcastId, userId) {
  * Update a scheduled broadcast (caption, scheduled time, timezone, channels).
  * Only works if status is 'scheduled'.
  */
-export async function updateScheduledBroadcast(broadcastId, userId, updates) {
+export async function updateScheduledBroadcast(broadcastId, userId, updates, workspaceId = null) {
   try {
-    const { data: post, error: fetchErr } = await supabase
+    let fetchQuery = supabase
       .from('broadcasts')
-      .select('id, status, user_id')
-      .eq('id', broadcastId)
-      .eq('user_id', userId)
-      .single();
+      .select('id, status, user_id, workspace_id, approval_status, review_version, scheduled_for')
+      .eq('id', broadcastId);
+    fetchQuery = applyTenantScope(fetchQuery, userId, workspaceId);
+    const { data: post, error: fetchErr } = await fetchQuery.single();
 
     if (fetchErr || !post) throw new Error('Broadcast not found or access denied');
-    if (post.status !== 'scheduled') {
-      throw new Error(`Cannot edit a post with status '${post.status}'. Only scheduled posts can be edited.`);
+    if (!['scheduled', 'draft'].includes(post.status)) {
+      throw new Error(`Cannot edit a post with status '${post.status}'. Only drafts or scheduled posts can be edited.`);
     }
 
     const allowedFields = {};
@@ -403,19 +442,29 @@ export async function updateScheduledBroadcast(broadcastId, userId, updates) {
         throw new Error('Scheduled time must be at least 2 minutes in the future.');
       }
       allowedFields.scheduled_for = newTime.toISOString();
+      if (post.status === 'draft') {
+        allowedFields.status = 'scheduled';
+      }
     }
     if (updates.userTimezone !== undefined)  allowedFields.user_timezone = updates.userTimezone;
     if (updates.selectedChannels !== undefined) {
       allowedFields.selected_channels = updates.selectedChannels;
       allowedFields.platform_data = { ...((await getBroadcastById(broadcastId))?.platform_data || {}), selectedChannels: updates.selectedChannels };
     }
+    if (updates.caption !== undefined || updates.selectedChannels !== undefined) {
+      if (post.approval_status && post.approval_status !== 'none') {
+        allowedFields.approval_status = 'none';
+        allowedFields.review_version = Number(post.review_version || 1) + 1;
+      }
+    }
     allowedFields.updated_at = new Date().toISOString();
 
-    const { data, error } = await supabase
+    let updateQuery = supabase
       .from('broadcasts')
       .update(allowedFields)
-      .eq('id', broadcastId)
-      .eq('user_id', userId)
+      .eq('id', broadcastId);
+    updateQuery = applyTenantScope(updateQuery, userId, workspaceId);
+    const { data, error } = await updateQuery
       .select()
       .single();
 
@@ -432,21 +481,31 @@ export async function updateScheduledBroadcast(broadcastId, userId, updates) {
  * Manually retry a failed broadcast.
  * Resets status to 'scheduled' and clears error state.
  */
-export async function retryFailedBroadcast(broadcastId, userId) {
+export async function retryFailedBroadcast(broadcastId, userId, workspaceId = null) {
   try {
-    const { data: post, error: fetchErr } = await supabase
+    let fetchQuery = supabase
       .from('broadcasts')
-      .select('id, status, user_id, attempt_count')
-      .eq('id', broadcastId)
-      .eq('user_id', userId)
-      .single();
+      .select('id, status, user_id, workspace_id, approval_status, attempt_count')
+      .eq('id', broadcastId);
+    fetchQuery = applyTenantScope(fetchQuery, userId, workspaceId);
+    const { data: post, error: fetchErr } = await fetchQuery.single();
 
     if (fetchErr || !post) throw new Error('Broadcast not found or access denied');
     if (post.status !== 'failed') {
       throw new Error(`Cannot retry a post with status '${post.status}'. Only failed posts can be retried.`);
     }
+    if (post.workspace_id) {
+      const { data: ws } = await supabase
+        .from('workspaces')
+        .select('require_client_review')
+        .eq('id', post.workspace_id)
+        .maybeSingle();
+      if (ws?.require_client_review && post.approval_status !== 'approved') {
+        throw new Error('This workspace requires client approval before retrying this post.');
+      }
+    }
 
-    const { data, error } = await supabase
+    let updateQuery = supabase
       .from('broadcasts')
       .update({
         status: 'scheduled',
@@ -456,8 +515,9 @@ export async function retryFailedBroadcast(broadcastId, userId) {
         scheduled_for: new Date(Date.now() + 30 * 1000).toISOString(), // 30s from now
         updated_at: new Date().toISOString(),
       })
-      .eq('id', broadcastId)
-      .eq('user_id', userId)
+      .eq('id', broadcastId);
+    updateQuery = applyTenantScope(updateQuery, userId, workspaceId);
+    const { data, error } = await updateQuery
       .select()
       .single();
 
@@ -474,14 +534,21 @@ export async function retryFailedBroadcast(broadcastId, userId) {
  * Get scheduled (and recently failed) broadcasts for a user.
  * Used by the Queue page.
  */
-export async function getScheduledBroadcasts(userId) {
+export async function getScheduledBroadcasts(userId, workspaceId = null) {
   try {
-    const { data, error } = await supabase
-      .from('broadcasts')
-      .select('*')
-      .eq('user_id', userId)
-      .in('status', ['scheduled', 'queued', 'processing', 'failed', 'cancelled', 'sent', 'partially_sent'])
-      .order('scheduled_for', { ascending: true });
+    const buildQuery = (useWorkspace) => {
+      let q = supabase
+        .from('broadcasts')
+        .select('*')
+        .in('status', ['draft', 'scheduled', 'queued', 'processing', 'failed', 'cancelled', 'sent', 'partially_sent'])
+        .order('scheduled_for', { ascending: true });
+      return useWorkspace && workspaceId ? q.eq('workspace_id', workspaceId) : q.eq('user_id', userId);
+    };
+
+    let { data, error } = await buildQuery(Boolean(workspaceId));
+    if (error && workspaceId && isMissingWorkspaceColumn(error)) {
+      ({ data, error } = await buildQuery(false));
+    }
 
     if (error) throw error;
     return data || [];
@@ -494,13 +561,20 @@ export async function getScheduledBroadcasts(userId) {
 /**
  * Get queue stats for the dashboard badge.
  */
-export async function getScheduledStats(userId) {
+export async function getScheduledStats(userId, workspaceId = null) {
   try {
-    const { data, error } = await supabase
-      .from('broadcasts')
-      .select('status')
-      .eq('user_id', userId)
-      .in('status', ['scheduled', 'queued', 'processing']);
+    const buildQuery = (useWorkspace) => {
+      let q = supabase
+        .from('broadcasts')
+        .select('status')
+        .in('status', ['scheduled', 'queued', 'processing']);
+      return useWorkspace && workspaceId ? q.eq('workspace_id', workspaceId) : q.eq('user_id', userId);
+    };
+
+    let { data, error } = await buildQuery(Boolean(workspaceId));
+    if (error && workspaceId && isMissingWorkspaceColumn(error)) {
+      ({ data, error } = await buildQuery(false));
+    }
 
     if (error) throw error;
     return { pending: (data || []).length };

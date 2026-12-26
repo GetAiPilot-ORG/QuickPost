@@ -1,3 +1,4 @@
+import { summarizePlatforms } from './dashboardPlatforms.js';
 import axios from 'axios';
 import supabase, { getConnectedAccounts } from './supabase.js';
 import { getAnalytics as getInstaPilotAnalytics, decryptToken } from './instapilot.js';
@@ -43,7 +44,7 @@ export function normalizeDashboardRange(value) {
   return RANGE_OPTIONS.has(range) ? range : 30;
 }
 
-export function summarizeBroadcasts(broadcasts = [], range = 30, now = new Date()) {
+export function summarizeBroadcasts(broadcasts = [], range = 30, now = new Date(), accounts = []) {
   const today = startOfUtcDay(now);
   const rangeStart = new Date(today);
   rangeStart.setUTCDate(rangeStart.getUTCDate() - range + 1);
@@ -108,6 +109,7 @@ export function summarizeBroadcasts(broadcasts = [], range = 30, now = new Date(
       recentActivity,
     },
     publishingTrend: trend,
+    platforms: summarizePlatforms(accounts, broadcasts, new Set(inRange)),
   };
 }
 
@@ -169,32 +171,50 @@ function isExpired(value, nowMs = Date.now()) {
   return Boolean(date && date.getTime() <= nowMs);
 }
 
-async function getBroadcastRows(userIds, range) {
+async function getBroadcastRows(userIds, range, workspaceId = null) {
   const since = new Date(Date.now() - range * 2 * 24 * 60 * 60 * 1000).toISOString();
-  const { data, error } = await supabase
-    .from('broadcasts')
-    .select('*')
-    .in('user_id', userIds)
-    .or(`created_at.gte.${since},posted_at.gte.${since},scheduled_for.gte.${since},status.in.(scheduled,queued,processing)`)
-    .order('created_at', { ascending: false })
-    .limit(500);
-  if (error) throw new Error(`Failed to load dashboard broadcasts: ${error.message}`);
-  return data || [];
+  const rows = [];
+  const pageSize = 500;
+  let useWorkspace = Boolean(workspaceId);
+  while (true) {
+    let query = supabase
+      .from('broadcasts')
+      .select('*')
+      .or(`created_at.gte.${since},posted_at.gte.${since},scheduled_for.gte.${since},status.in.(scheduled,queued,processing)`)
+      .order('id', { ascending: true })
+      .limit(pageSize);
+    query = useWorkspace ? query.eq('workspace_id', workspaceId) : query.in('user_id', userIds);
+    if (rows.length) query = query.gt('id', rows.at(-1).id);
+    const { data, error } = await query;
+    if (error && useWorkspace && /workspace_id/i.test(error.message || '')) {
+      useWorkspace = false;
+      rows.length = 0;
+      continue;
+    }
+    if (error) throw new Error(`Failed to load dashboard broadcasts: ${error.message}`);
+    rows.push(...(data || []));
+    if (!data || data.length < pageSize) return rows;
+  }
 }
 
-async function getInstagramAccountRows(userIds, instagramAccountId) {
-  let query = supabase
-    .from('instagram_accounts')
-    .select('id, instagram_business_account_id, instagram_username, profile_picture_url, followers_count, media_count, access_token_encrypted, token_expires_at, token_status, updated_at, is_connected')
-    .in('user_id', userIds)
-    .eq('is_connected', true)
-    .order('updated_at', { ascending: false });
+async function getInstagramAccountRows(userIds, instagramAccountId, workspaceId = null) {
+  const buildQuery = (useWs) => {
+    let q = supabase
+      .from('instagram_accounts')
+      .select('id, instagram_business_account_id, instagram_username, profile_picture_url, followers_count, media_count, access_token_encrypted, token_expires_at, token_status, updated_at, is_connected')
+      .eq('is_connected', true)
+      .order('updated_at', { ascending: false });
+    q = useWs && workspaceId ? q.eq('workspace_id', workspaceId) : q.in('user_id', userIds);
+    if (instagramAccountId && instagramAccountId !== 'all') {
+      q = q.eq('id', instagramAccountId);
+    }
+    return q;
+  };
 
-  if (instagramAccountId && instagramAccountId !== 'all') {
-    query = query.eq('id', instagramAccountId);
+  let { data, error } = await buildQuery(Boolean(workspaceId));
+  if (error && workspaceId && /workspace_id/i.test(error.message || '')) {
+    ({ data, error } = await buildQuery(false));
   }
-
-  const { data, error } = await query;
   if (error) {
     console.warn('[DASHBOARD] Instagram accounts unavailable:', error.message);
     return [];
@@ -224,7 +244,7 @@ async function readInstagramProfile(account, accessToken) {
   return data || {};
 }
 
-async function readInstagramInsights(account, accessToken, range) {
+export async function readInstagramInsights(account, accessToken, range) {
   const id = account.instagram_business_account_id;
   const until = Math.floor(Date.now() / 1000);
   const since = until - range * 24 * 60 * 60;
@@ -235,10 +255,16 @@ async function readInstagramInsights(account, accessToken, range) {
   for (const metric of metrics) {
     try {
       const { data } = await axios.get(`${getGraphBase(accessToken)}/${id}/insights`, {
-        params: { metric, period: 'day', since, until, access_token: accessToken },
+        params: {
+          metric, period: 'day', since, until, access_token: accessToken,
+          ...(['views', 'profile_views'].includes(metric) ? { metric_type: 'total_value' } : {}),
+        },
         timeout: 10000,
       });
-      values[metric] = sumInsightValues(data?.data?.[0]?.values || []);
+      const insight = data?.data?.[0];
+      values[metric] = Number.isFinite(insight?.total_value?.value)
+        ? insight.total_value.value
+        : sumInsightValues(insight?.values || []);
       if (values[metric] === null) {
         unavailable.push(`${metric} was not returned by Meta for this period.`);
       }
@@ -273,9 +299,7 @@ function cleanInstagramGrowthError(message) {
 }
 
 export function sumInsightValues(rows = []) {
-  const numbers = rows.map((row) => Number(row?.value)).filter(Number.isFinite);
-  if (numbers.length === 0) return null;
-  return numbers.reduce((sum, value) => sum + value, 0);
+  return sumNullable(rows.map((row) => row?.value));
 }
 
 async function readTopInstagramMedia(account, accessToken) {
@@ -353,7 +377,7 @@ async function upsertMetricSnapshot(userId, account, metrics) {
 
 async function buildInstagramGrowth(user, range, instagramAccountId) {
   const userIds = getUserIds(user);
-  const accounts = await getInstagramAccountRows(userIds, instagramAccountId);
+  const accounts = await getInstagramAccountRows(userIds, instagramAccountId, user?.workspaceId || null);
 
   if (accounts.length === 0) {
     return {
@@ -450,7 +474,7 @@ async function buildInstagramGrowth(user, range, instagramAccountId) {
 }
 
 function sumNullable(values) {
-  const numbers = values.filter((value) => Number.isFinite(Number(value)));
+  const numbers = values.filter((value) => value != null && value !== '' && Number.isFinite(Number(value)));
   if (numbers.length === 0) return null;
   return numbers.reduce((sum, value) => sum + Number(value), 0);
 }
@@ -464,11 +488,11 @@ async function buildAutomationSummary(user, range) {
     }),
     getDailyMetrics(user, { startDate: since }).catch((error) => {
       console.warn('[DASHBOARD] AutoDM metrics unavailable:', error.message);
-      return [];
+      return null;
     }),
   ]);
 
-  const autodm = dailyMetrics.reduce(
+  const autodm = dailyMetrics?.reduce(
     (total, row) => ({
       messagesSent: total.messagesSent + (row.messages_sent || 0),
       messagesSeen: total.messagesSeen + (row.messages_seen || 0),
@@ -481,118 +505,6 @@ async function buildAutomationSummary(user, range) {
   return { instapilot, autodm };
 }
 
-async function reconcileBroadcastsWithLivePlatforms(broadcasts, connectedAccounts, userIds) {
-  let activeBroadcasts = [...broadcasts];
-  const igAccounts = connectedAccounts?.instagramAccounts || [];
-
-  for (const account of igAccounts) {
-    const targetIgId = account.instagram_business_id || account.id;
-    if (!targetIgId) continue;
-    try {
-      const { data: tokenRow } = await supabase
-        .from('social_tokens')
-        .select('access_token')
-        .in('user_id', userIds)
-        .eq('provider', 'instagram')
-        .order('updated_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const accessToken = tokenRow?.access_token || process.env.INSTAGRAM_ACCESS_TOKEN;
-      if (accessToken) {
-        const isDirectToken = accessToken.startsWith('IG') || accessToken.startsWith('IGA');
-        const graphEndpoint = isDirectToken
-          ? `https://graph.instagram.com/v24.0/${targetIgId}/media`
-          : `https://graph.facebook.com/v19.0/${targetIgId}/media`;
-
-        let igRes;
-        try {
-          igRes = await axios.get(graphEndpoint, {
-            params: {
-              access_token: accessToken,
-              fields: 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp',
-              limit: 50,
-            },
-            timeout: 8000,
-          });
-        } catch (fetchErr) {
-          if (isDirectToken) {
-            igRes = await axios
-              .get(`https://graph.instagram.com/v24.0/me/media`, {
-                params: {
-                  access_token: accessToken,
-                  fields: 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp',
-                  limit: 50,
-                },
-                timeout: 8000,
-              })
-              .catch(() => null);
-          }
-        }
-
-        const liveIgMedia = igRes?.data?.data || [];
-        const liveIgIds = new Set(liveIgMedia.map((m) => String(m.id)));
-        const oldestTimestamp =
-          liveIgMedia.length > 0
-            ? Math.min(...liveIgMedia.map((m) => new Date(m.timestamp).getTime()).filter(Boolean))
-            : null;
-
-        const deletedDbPostIds = [];
-        const deletedMediaIds = [];
-
-        activeBroadcasts = activeBroadcasts.filter((b) => {
-          if (!b.instagram_post_id) return true;
-          const postTime = new Date(b.posted_at || b.created_at).getTime();
-          const isWithinLiveWindow = oldestTimestamp ? postTime >= oldestTimestamp - 60000 : true;
-
-          if (isWithinLiveWindow && !liveIgIds.has(String(b.instagram_post_id))) {
-            console.log(`🗑️ [DASHBOARD] Detected Instagram post deleted externally: ${b.instagram_post_id} (broadcast ${b.id})`);
-            deletedMediaIds.push(b.instagram_post_id);
-
-            const hasOtherLiveChannels =
-              b.youtube_success ||
-              b.facebook_success ||
-              b.pinterest_success ||
-              b.linkedin_success ||
-              b.x_success ||
-              b.threads_success;
-            if (!hasOtherLiveChannels) {
-              deletedDbPostIds.push(b.id);
-              return false;
-            } else {
-              b.instagram_success = false;
-              b.instagram_post_id = null;
-              b.instagram_url = null;
-              supabase
-                .from('broadcasts')
-                .update({ instagram_success: false, instagram_post_id: null, instagram_url: null })
-                .eq('id', b.id)
-                .then();
-              return true;
-            }
-          }
-          return true;
-        });
-
-        if (deletedDbPostIds.length > 0) {
-          supabase.from('broadcasts').delete().in('id', deletedDbPostIds).then();
-        }
-        if (deletedMediaIds.length > 0) {
-          supabase
-            .from('automations')
-            .update({ is_active: false, expired_at: new Date().toISOString() })
-            .in('media_id', deletedMediaIds)
-            .then();
-        }
-      }
-    } catch (err) {
-      console.warn('[DASHBOARD] Live IG reconciliation skipped:', err.message);
-    }
-  }
-
-  return activeBroadcasts;
-}
-
 export async function getDashboardOverview(user, query = {}) {
   const range = normalizeDashboardRange(query.range);
   const instagramAccountId = query.instagramAccountId || 'all';
@@ -600,15 +512,15 @@ export async function getDashboardOverview(user, query = {}) {
   if (userIds.length === 0) throw new Error('Missing dashboard user');
 
   const [rawBroadcasts, connectedAccounts] = await Promise.all([
-    getBroadcastRows(userIds, range),
+    getBroadcastRows(userIds, range, user?.workspaceId || null),
     getConnectedAccounts(user),
   ]);
 
-  const broadcasts = await reconcileBroadcastsWithLivePlatforms(rawBroadcasts, connectedAccounts, userIds);
-  const broadcastSummary = summarizeBroadcasts(broadcasts, range);
+  const accounts = summarizeConnectedAccounts(connectedAccounts);
+  const broadcastSummary = summarizeBroadcasts(rawBroadcasts, range, new Date(), accounts.accounts);
   const [instagramGrowth, automation] = await Promise.all([
-    buildInstagramGrowth(user, range, instagramAccountId),
-    buildAutomationSummary(user, range),
+    buildInstagramGrowth(user, range, instagramAccountId).catch(() => ({ accounts: [], unavailable: true })),
+    buildAutomationSummary(user, range).catch(() => ({ unavailable: true })),
   ]);
 
   return {
@@ -616,7 +528,7 @@ export async function getDashboardOverview(user, query = {}) {
     range,
     generatedAt: new Date().toISOString(),
     ...broadcastSummary,
-    accounts: summarizeConnectedAccounts(connectedAccounts),
+    accounts,
     instagramGrowth,
     automation,
   };

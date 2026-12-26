@@ -9,6 +9,7 @@ import { encryptTokenBundle } from '../_shared/tokenService.ts';
 interface OAuthStatePayload {
   uid: string;
   email?: string | null;
+  workspaceId?: string | null;
   iat: number;
   nonce: string;
   redirect: string;
@@ -290,6 +291,7 @@ Deno.serve(async (request: Request) => {
     );
     const accountPayload = {
       user_id: appUserId,
+      ...(statePayload.workspaceId ? { workspace_id: statePayload.workspaceId } : {}),
       page_id: igUser.id,
       page_name: igUser.name ?? igUser.username ?? null,
       instagram_business_account_id: igUser.id,
@@ -334,6 +336,7 @@ Deno.serve(async (request: Request) => {
     const { error: socialTokenError } = await supabase.from('social_tokens').upsert(
       {
         user_id: appUserId,
+        ...(statePayload.workspaceId ? { workspace_id: statePayload.workspaceId } : {}),
         provider: 'instagram',
         access_token: tokenForStorage.access_token,
         token_expiry: expiresAt,

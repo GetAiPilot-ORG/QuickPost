@@ -32,6 +32,31 @@ const PLATFORMS = [
   { id: "mastodon", label: "Mastodon", icon: "/icons/mastodon-round-icon.svg" },
 ];
 
+function extractCardPreviewText(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return "";
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed?.elements) && parsed.elements.length > 0) {
+        const el = parsed.elements[0] || {};
+        const title = String(el.title || "").trim();
+        const subtitle = String(el.subtitle || "").trim();
+        const preview = [title, subtitle].filter(Boolean).join(" — ");
+        if (preview) return preview;
+        if (el.image_url) return "📸 Card";
+        return "Interactive card";
+      }
+      if (typeof parsed?.text === "string" && parsed.text.trim()) {
+        return parsed.text.trim();
+      }
+    } catch {}
+  }
+
+  return trimmed;
+}
+
 function getPlatformIcon(platformId) {
   const match = PLATFORMS.find((p) => p.id === platformId);
   return match?.icon || "/icons/share-icon.svg";
@@ -169,6 +194,70 @@ export default function SocialInboxPage() {
     scrollToBottom();
   }, [selectedItemId]);
 
+  // Helper to merge fetched items while preserving locally cached metadata like databaseId/thread state
+  const inboxMergeKey = (item) => {
+    const raw = String(item?.externalConversationId || item?.commentId || item?.id || "").replace(
+      /^(ig|fb|yt|bsky|bluesky|masto|threads):/,
+      ""
+    );
+    return `${item?.platform || ""}:${raw}`;
+  };
+
+  const applyInboxPayload = useCallback((data, { merge = false } = {}) => {
+    if (!data?.success) return;
+    const aggregatedItems = data.items || [];
+    setPlatformStatuses((prev) => ({ ...(prev || {}), ...(data.platformStatuses || {}) }));
+    const nextUnreadChanges = [];
+    setItems((currentItems) => {
+      const currentByKey = new Map(currentItems.map((item) => [inboxMergeKey(item), item]));
+      const mergedMap = merge ? new Map(currentItems.map((item) => [inboxMergeKey(item), item])) : new Map();
+
+      for (const item of aggregatedItems) {
+        const key = inboxMergeKey(item);
+        const current = currentByKey.get(key);
+        const itemTime = item.createdAt ? Date.parse(item.createdAt) : 0;
+        const currentTime = current?.createdAt ? Date.parse(current.createdAt) : 0;
+        const alreadyReadLocally = Boolean(
+          merge &&
+            current &&
+            (current.unreadCount || 0) === 0 &&
+            !current.unread &&
+            itemTime <= currentTime
+        );
+        const unreadCount = alreadyReadLocally
+          ? 0
+          : item.unreadCount !== undefined
+          ? item.unreadCount
+          : item.unread
+          ? 1
+          : 0;
+        nextUnreadChanges.push({ id: item.id, unread: unreadCount > 0 });
+        mergedMap.set(key, {
+          ...item,
+          databaseId: item.databaseId || current?.databaseId || null,
+          authorAvatar: item.authorAvatar || current?.authorAvatar || null,
+          authorName: item.authorName || current?.authorName || "User",
+          replies: current?.threadLoaded ? (current.replies || []) : item.replies,
+          threadLoaded: Boolean(current?.threadLoaded),
+          unreadCount,
+          unread: unreadCount > 0,
+        });
+      }
+
+      return Array.from(mergedMap.values()).sort(
+        (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)
+      );
+    });
+    setUnreadIds((prev) => {
+      const next = new Set(prev);
+      for (const entry of nextUnreadChanges) {
+        if (entry.unread) next.add(entry.id);
+        else next.delete(entry.id);
+      }
+      return next;
+    });
+  }, []);
+
   // Load conversations list from backend
   const loadInboxStream = useCallback(async (isRefresh = false, isSilent = false) => {
     if (isRefresh) setRefreshing(true);
@@ -176,12 +265,15 @@ export default function SocialInboxPage() {
 
     try {
       let res;
+      let loadedFromDb = false;
       if (isRefresh) {
         res = await apiClient.get("/api/inbox/stream", { params: { refresh: 1 } });
       } else {
         try {
           res = await apiClient.get("/api/inbox/conversations", { params: { limit: 50 } });
-          if (!(res.data?.items || []).length) {
+          if ((res.data?.items || []).length > 0) {
+            loadedFromDb = true;
+          } else {
             res = await apiClient.get("/api/inbox/stream");
           }
         } catch {
@@ -190,28 +282,19 @@ export default function SocialInboxPage() {
       }
 
       if (res.data?.success) {
-        const aggregatedItems = res.data.items || [];
-        setPlatformStatuses(res.data.platformStatuses || {});
-        setItems((currentItems) => {
-          const currentById = new Map(currentItems.map((item) => [item.id, item]));
-          return aggregatedItems.map((item) => {
-            const current = currentById.get(item.id);
-            const unreadCount = item.unreadCount !== undefined ? item.unreadCount : (item.unread ? 1 : 0);
-            return {
-              ...item,
-              authorAvatar: item.authorAvatar || current?.authorAvatar || null,
-              authorName: item.authorName || current?.authorName || "User",
-              replies: current?.threadLoaded ? (current.replies || []) : item.replies,
-              threadLoaded: Boolean(current?.threadLoaded),
-              unreadCount,
-              unread: unreadCount > 0,
-            };
-          });
-        });
-        const initialUnread = new Set(
-          aggregatedItems.filter((i) => (i.unreadCount > 0) || i.unread).map((i) => i.id)
-        );
-        setUnreadIds((prev) => new Set([...prev, ...initialUnread]));
+        applyInboxPayload(res.data);
+      }
+
+      // Sync latest platform comments (Bluesky/Threads/YouTube/etc.) in background on initial open
+      if (loadedFromDb && !isRefresh && !isSilent) {
+        void apiClient
+          .get("/api/inbox/stream")
+          .then((streamRes) => {
+            if (streamRes.data?.success && (streamRes.data?.items || []).length > 0) {
+              applyInboxPayload(streamRes.data, { merge: true });
+            }
+          })
+          .catch(() => {});
       }
     } catch (err) {
       console.error("Failed to load inbox stream:", err);
@@ -219,11 +302,18 @@ export default function SocialInboxPage() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [applyInboxPayload]);
 
-  // Initial load on mount
+  // Initial load on mount & workspace switch
   useEffect(() => {
     loadInboxStream();
+    const handleWorkspaceChanged = () => {
+      loadInboxStream();
+    };
+    window.addEventListener("qp:workspace-changed", handleWorkspaceChanged);
+    return () => {
+      window.removeEventListener("qp:workspace-changed", handleWorkspaceChanged);
+    };
   }, [loadInboxStream]);
 
   // Fetch thread messages for active conversation
@@ -233,7 +323,7 @@ export default function SocialInboxPage() {
 
     try {
       let threadReplies = [];
-      const conversationId = String(item.commentId || item.id).replace(/^(ig|fb):/, "");
+      const conversationId = String(item.commentId || item.id).replace(/^(ig|fb|yt|bsky|bluesky|masto|threads):/, "");
 
       // 1. Fetch from our fast database / Redis first (includes immediate incoming webhooks)
       if (item.databaseId) {
@@ -248,7 +338,7 @@ export default function SocialInboxPage() {
       }
 
       // 2. If no database messages yet or live fallback needed, check platform live thread
-      if (!threadReplies.length && ["instagram", "facebook"].includes(item.platform)) {
+      if (!threadReplies.length && ["instagram", "facebook", "threads", "bluesky"].includes(item.platform)) {
         try {
           const response = await apiClient.get("/api/inbox/thread", {
             params: {
@@ -390,7 +480,7 @@ export default function SocialInboxPage() {
 
               return {
                 ...item,
-                text: newMsg.body || item.text,
+                text: extractCardPreviewText(newMsg.body) || item.text,
                 createdAt: newMsg.sent_at || newMsg.created_at,
                 replies: nextReplies,
                 threadLoaded: true,
@@ -491,7 +581,8 @@ export default function SocialInboxPage() {
         if (statusFilter === "replied" && !item.replied) return false;
         if (searchQuery.trim()) {
           const q = searchQuery.toLowerCase();
-          const match = item.text?.toLowerCase().includes(q) ||
+          const previewText = extractCardPreviewText(item.text).toLowerCase();
+          const match = previewText.includes(q) ||
             item.authorName?.toLowerCase().includes(q) ||
             item.authorHandle?.toLowerCase().includes(q);
           if (!match) return false;
@@ -719,6 +810,11 @@ export default function SocialInboxPage() {
               <div style={{ padding: 32, textAlign: "center", color: "var(--slate)" }}>
                 <MessageCircle size={28} style={{ margin: "0 auto 8px", opacity: 0.4 }} />
                 <div style={{ fontSize: 13, fontWeight: 600 }}>No conversations found</div>
+                {selectedPlatform !== "all" && platformStatuses?.[selectedPlatform]?.error && (
+                  <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 8, lineHeight: 1.4 }}>
+                    {platformStatuses[selectedPlatform].error}
+                  </div>
+                )}
               </div>
             ) : (
               filteredItems.map((item) => {
@@ -765,7 +861,7 @@ export default function SocialInboxPage() {
                       >
                         {unreadCount > 1
                           ? `${unreadCount >= 4 ? "4+" : unreadCount} new messages`
-                          : (item.text || "Direct message")}
+                          : (extractCardPreviewText(item.text) || "Direct message")}
                       </div>
                       {unreadCount > 0 && (
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -844,15 +940,22 @@ export default function SocialInboxPage() {
                       let imageUrl = msg.imageUrl || msg.mediaUrl || msg.rawPayload?.imageUrl || msg.rawPayload?.image_url || null;
                       let buttons = (msg.buttons && msg.buttons.length) ? msg.buttons : (msg.rawPayload?.buttons || []);
 
-                      // Extract template card properties if JSON string
+                      // Extract template card / button payload properties if JSON string
                       if (text && text.startsWith("{")) {
                         try {
                           const parsed = JSON.parse(text);
-                          const el = parsed.elements?.[0] || {};
-                          text = el.title || "";
-                          if (el.subtitle) text += "\n" + el.subtitle;
-                          if (el.image_url && !imageUrl) imageUrl = el.image_url;
-                          if (el.buttons && el.buttons.length && !buttons.length) buttons = el.buttons;
+                          if (Array.isArray(parsed.elements)) {
+                            const el = parsed.elements[0] || {};
+                            text = el.title || "";
+                            if (el.subtitle) text += "\n" + el.subtitle;
+                            if (el.image_url && !imageUrl) imageUrl = el.image_url;
+                            if (el.buttons && el.buttons.length && !buttons.length) buttons = el.buttons;
+                          } else if (typeof parsed.text === "string") {
+                            text = parsed.text;
+                            if (Array.isArray(parsed.buttons) && parsed.buttons.length && !buttons.length) {
+                              buttons = parsed.buttons;
+                            }
+                          }
                         } catch {}
                       }
 

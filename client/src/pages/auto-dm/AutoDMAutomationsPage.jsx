@@ -388,7 +388,7 @@ function AnalyticsModal({ automation, analytics, loading, commentRows, commentsL
                         style={{ padding: '4px 8px', fontSize: '12px' }}
                         onClick={() => navigator.clipboard?.writeText(automation.media_id || '')}
                       >
-                        <Copy size={13} />
+                        <HugeiconsIcon icon={Copy01Icon} size={13} strokeWidth={1.8} />
                         Copy
                       </button>
                     )}

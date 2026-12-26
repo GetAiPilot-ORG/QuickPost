@@ -28,6 +28,8 @@ import {
   authenticateUser,
   generateToken,
 } from "../middleware/authenticateUser.js";
+import { requireWorkspaceConnector, requireWorkspaceEditor } from "../middleware/workspaceAuth.js";
+import { resolveWorkspaceContext } from "../services/workspaces.js";
 
 async function notifyAccountConnected(userId, platformName, accountUsername) {
   try {
@@ -75,6 +77,85 @@ function decodeState(state) {
   }
 }
 
+function withWorkspaceState(state, workspaceId) {
+  if (!workspaceId) return state;
+  const decoded = decodeState(state) || {};
+  return Buffer.from(JSON.stringify({ ...decoded, workspaceId })).toString("base64url");
+}
+
+async function resolveOAuthInitContext(token, requestedWorkspaceId = null) {
+  const {
+    data: { user },
+    error,
+  } = await supabase.auth.getUser(token);
+  if (error || !user) throw error || new Error("User not found");
+
+  const dbUser = await createOrUpdateUser(
+    user.email,
+    user.user_metadata?.full_name || user.email?.split("@")[0],
+    user.id,
+    user.user_metadata?.avatar_url,
+  );
+  const wsCtx = await resolveWorkspaceContext(
+    {
+      userId: dbUser.id,
+      authUserId: user.id,
+      email: user.email,
+      name: dbUser.name,
+    },
+    requestedWorkspaceId || null,
+  );
+  if (!wsCtx.capabilities?.can_connect) {
+    const err = new Error("Your current workspace role cannot connect social accounts.");
+    err.code = "WORKSPACE_ROLE_FORBIDDEN";
+    throw err;
+  }
+  return {
+    userId: dbUser.id,
+    authUserId: user.id,
+    workspaceId: wsCtx.workspace?.id || null,
+    workspaceOwnerId: wsCtx.workspace?.owner_user_id || dbUser.id,
+  };
+}
+
+async function attachWorkspaceToTokens({ userId, workspaceId, provider, accountId = null, accountIds = null }) {
+  if (!workspaceId || !userId || !provider) return;
+  try {
+    let q = supabase
+      .from("social_tokens")
+      .update({ workspace_id: workspaceId })
+      .eq("user_id", userId)
+      .eq("provider", provider);
+    if (Array.isArray(accountIds) && accountIds.length > 0) {
+      q = q.in("account_id", accountIds.map(String));
+    } else if (accountId) {
+      q = q.eq("account_id", String(accountId));
+    } else {
+      // Only claim the most recently updated token row or rows without a workspace
+      const { data: latestRow } = await supabase
+        .from("social_tokens")
+        .select("id")
+        .eq("user_id", userId)
+        .eq("provider", provider)
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (latestRow?.id) {
+        q = q.eq("id", latestRow.id);
+      } else {
+        q = q.is("workspace_id", null);
+      }
+    }
+    const { error } = await q;
+    if (error && !/workspace_id/i.test(error.message || "")) {
+      console.warn(`⚠️ [AUTH] attachWorkspaceToTokens(${provider}) error:`, error.message);
+    }
+    clearTokensCache(userId, workspaceId);
+  } catch (err) {
+    console.warn(`⚠️ [AUTH] attachWorkspaceToTokens(${provider}) skipped:`, err?.message);
+  }
+}
+
 function dashboardRedirect(params) {
   const url = new URL("/dashboard", CLIENT_URL);
   Object.entries(params).forEach(([key, value]) => {
@@ -90,19 +171,37 @@ function requireJwtSecret() {
 }
 requireJwtSecret();
 
-async function getConnectedTargetCount(userId) {
-  const [{ data: socialRows, error: socialError }, { data: instagramRows, error: instagramError }] = await Promise.all([
-    supabase
-      .from("social_tokens")
-      .select("provider, account_id, page_id, instagram_business_id, username")
-      .eq("user_id", userId)
-      .neq("provider", "instagram"),
-    supabase
-      .from("instagram_accounts")
-      .select("instagram_business_account_id")
-      .eq("user_id", userId)
-      .eq("is_connected", true),
+async function getConnectedTargetCount(userId, workspaceId = null) {
+  let socialQuery = supabase
+    .from("social_tokens")
+    .select("provider, account_id, page_id, instagram_business_id, username")
+    .neq("provider", "instagram");
+  socialQuery = workspaceId ? socialQuery.eq("workspace_id", workspaceId) : socialQuery.eq("user_id", userId);
+
+  let igQuery = supabase
+    .from("instagram_accounts")
+    .select("instagram_business_account_id")
+    .eq("is_connected", true);
+  igQuery = workspaceId ? igQuery.eq("workspace_id", workspaceId) : igQuery.eq("user_id", userId);
+
+  let [{ data: socialRows, error: socialError }, { data: instagramRows, error: instagramError }] = await Promise.all([
+    socialQuery,
+    igQuery,
   ]);
+  if (workspaceId && (socialError || instagramError)) {
+    [{ data: socialRows, error: socialError }, { data: instagramRows, error: instagramError }] = await Promise.all([
+      supabase
+        .from("social_tokens")
+        .select("provider, account_id, page_id, instagram_business_id, username")
+        .eq("user_id", userId)
+        .neq("provider", "instagram"),
+      supabase
+        .from("instagram_accounts")
+        .select("instagram_business_account_id")
+        .eq("user_id", userId)
+        .eq("is_connected", true),
+    ]);
+  }
   if (socialError) throw socialError;
   if (instagramError) throw instagramError;
 
@@ -121,13 +220,14 @@ async function getConnectedTargetCount(userId) {
 
 async function assertCanConnectTarget({ user, provider, accountId }) {
   const userId = user.userId;
-  const entitlementUserId = user.authUserId || userId;
+  const workspaceId = user.workspaceId || null;
+  const entitlementUserId = user.workspaceOwnerId || user.authUserId || userId;
   let email = user.email;
   if (!email) {
     const { data, error } = await supabase
       .from("users")
       .select("email")
-      .eq("id", userId)
+      .eq("id", entitlementUserId)
       .maybeSingle();
     if (error) throw error;
     email = data?.email || null;
@@ -138,18 +238,18 @@ async function assertCanConnectTarget({ user, provider, accountId }) {
   if (!Number.isFinite(limit)) return;
 
   if (accountId) {
-    const { data: existingToken, error: existingTokenError } = await supabase
+    let existingQuery = supabase
       .from("social_tokens")
       .select("id")
-      .eq("user_id", userId)
       .eq("provider", provider)
-      .eq("account_id", accountId)
-      .maybeSingle();
-    if (existingTokenError) throw existingTokenError;
+      .eq("account_id", accountId);
+    existingQuery = workspaceId ? existingQuery.eq("workspace_id", workspaceId) : existingQuery.eq("user_id", userId);
+    const { data: existingToken, error: existingTokenError } = await existingQuery.maybeSingle();
+    if (existingTokenError && !/workspace_id/i.test(existingTokenError.message || "")) throw existingTokenError;
     if (existingToken) return;
   }
 
-  const used = await getConnectedTargetCount(userId);
+  const used = await getConnectedTargetCount(userId, workspaceId);
   if (used >= limit) {
     const error = new Error(`Your plan allows ${limit} connected social account${limit === 1 ? "" : "s"}. Disconnect one account or upgrade to connect more.`);
     error.code = "PLAN_LIMIT_REACHED";
@@ -171,31 +271,13 @@ router.get("/google", (req, res) => {
 
 router.get("/youtube", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] YouTube init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      // Sync user and get consistent ID
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -203,7 +285,7 @@ router.get("/youtube", async (req, res) => {
       );
     }
 
-    const state = googleOAuth.makeState(userId);
+    const state = withWorkspaceState(googleOAuth.makeState(ctx.userId), ctx.workspaceId);
     const authUrl = googleOAuth.getAuthorizationUrl(state);
     res.redirect(authUrl);
   } catch (error) {
@@ -229,6 +311,12 @@ router.get("/google/callback", async (req, res) => {
         decodedState.userId,
       );
       await googleOAuth.storeTokens(decodedState.userId, tokenData);
+      await attachWorkspaceToTokens({
+        userId: decodedState.userId,
+        workspaceId: decodedState.workspaceId,
+        provider: "youtube",
+        accountId: tokenData.userInfo?.channelId || null,
+      });
       notifyAccountConnected(
         decodedState.userId,
         "YouTube",
@@ -269,31 +357,13 @@ router.get("/google/callback", async (req, res) => {
 
 router.get("/googleBusiness", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] Google Business init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      // Sync user and get consistent ID
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -301,7 +371,7 @@ router.get("/googleBusiness", async (req, res) => {
       );
     }
 
-    const state = googleBusinessOAuth.makeState(userId);
+    const state = withWorkspaceState(googleBusinessOAuth.makeState(ctx.userId), ctx.workspaceId);
     const authUrl = googleBusinessOAuth.getAuthorizationUrl(state);
     res.redirect(authUrl);
   } catch (error) {
@@ -326,6 +396,11 @@ router.get("/googleBusiness/callback", async (req, res) => {
         decodedState.userId,
       );
       await googleBusinessOAuth.storeTokens(decodedState.userId, tokenData);
+      await attachWorkspaceToTokens({
+        userId: decodedState.userId,
+        workspaceId: decodedState.workspaceId,
+        provider: "googleBusiness",
+      });
       notifyAccountConnected(
         decodedState.userId,
         "Google Business",
@@ -401,29 +476,13 @@ router.get("/instagram/callback", async (req, res) => {
 
 router.get("/facebook", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] Facebook init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -431,7 +490,7 @@ router.get("/facebook", async (req, res) => {
       );
     }
 
-    const state = facebookOAuth.makeState(userId);
+    const state = withWorkspaceState(facebookOAuth.makeState(ctx.userId), ctx.workspaceId);
     const authUrl = facebookOAuth.getAuthorizationUrl(state);
     return res.redirect(authUrl);
   } catch (error) {
@@ -472,6 +531,7 @@ router.get("/facebook/callback", async (req, res) => {
     pendingOAuthSelections.set(pendingId, {
       provider: "facebook",
       userId: parsed.userId,
+      workspaceId: parsed.workspaceId || null,
       tokenData,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
@@ -490,29 +550,13 @@ router.get("/facebook/callback", async (req, res) => {
 
 router.get("/pinterest", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] Pinterest init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -522,7 +566,8 @@ router.get("/pinterest", async (req, res) => {
 
     const state = Buffer.from(
       JSON.stringify({
-        userId,
+        userId: ctx.userId,
+        workspaceId: ctx.workspaceId,
         provider: "pinterest",
         nonce: crypto.randomUUID(),
         ts: Date.now(),
@@ -571,6 +616,11 @@ router.get("/pinterest/callback", async (req, res) => {
   try {
     const tokenData = await pinterestOAuth.exchangeCodeForToken(code);
     await pinterestOAuth.storeTokens(parsed.userId, tokenData);
+    await attachWorkspaceToTokens({
+      userId: parsed.userId,
+      workspaceId: parsed.workspaceId,
+      provider: "pinterest",
+    });
     notifyAccountConnected(parsed.userId, "Pinterest", tokenData.username);
     try {
       fs.appendFileSync('/tmp/pinterest_oauth.log', `[${new Date().toISOString()}] Success for user ${parsed.userId} (@${tokenData.username})\n`);
@@ -590,7 +640,7 @@ router.get("/pinterest/callback", async (req, res) => {
 /* ---------------- BLUESKY ---------------- */
 
 // Bluesky uses a different auth flow - handle and app password
-router.post("/bluesky/connect", authenticateUser, async (req, res) => {
+router.post("/bluesky/connect", authenticateUser, requireWorkspaceConnector, async (req, res) => {
   try {
     const { handle, appPassword } = req.body;
     const userId = req.user.userId;
@@ -619,6 +669,12 @@ router.post("/bluesky/connect", authenticateUser, async (req, res) => {
 
     // Store credentials
     await blueskyAuth.storeCredentials(userId, sessionData);
+    await attachWorkspaceToTokens({
+      userId,
+      workspaceId: req.user.workspaceId,
+      provider: "bluesky",
+      accountId: sessionData.did,
+    });
 
     res.json({
       success: true,
@@ -638,29 +694,13 @@ router.post("/bluesky/connect", authenticateUser, async (req, res) => {
 
 router.get("/linkedin", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] LinkedIn init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -668,7 +708,7 @@ router.get("/linkedin", async (req, res) => {
       );
     }
 
-    const state = linkedinOAuth.makeState(userId);
+    const state = withWorkspaceState(linkedinOAuth.makeState(ctx.userId), ctx.workspaceId);
     const authUrl = linkedinOAuth.getAuthorizationUrl(state);
     return res.redirect(authUrl);
   } catch (error) {
@@ -698,6 +738,11 @@ router.get("/linkedin/callback", async (req, res) => {
   try {
     const tokenData = await linkedinOAuth.exchangeCodeForToken(code);
     await linkedinOAuth.storeTokens(parsed.userId, tokenData);
+    await attachWorkspaceToTokens({
+      userId: parsed.userId,
+      workspaceId: parsed.workspaceId,
+      provider: "linkedin",
+    });
     notifyAccountConnected(parsed.userId, "LinkedIn", tokenData.name);
 
     res.redirect(`${CLIENT_URL}/dashboard?success=linkedin_connected`);
@@ -709,7 +754,7 @@ router.get("/linkedin/callback", async (req, res) => {
 
 /* ---------------- MASTODON ---------------- */
 
-router.post("/mastodon/init", authenticateUser, async (req, res) => {
+router.post("/mastodon/init", authenticateUser, requireWorkspaceConnector, async (req, res) => {
   try {
     const { instanceUrl } = req.body;
     const userId = req.user.userId;
@@ -726,11 +771,14 @@ router.post("/mastodon/init", authenticateUser, async (req, res) => {
     const registration = await mastodonOAuth.registerApp(cleanUrl);
 
     // 2. Create state with all needed info
-    const state = mastodonOAuth.makeState(
-      userId,
-      cleanUrl,
-      registration.clientId,
-      registration.clientSecret,
+    const state = withWorkspaceState(
+      mastodonOAuth.makeState(
+        userId,
+        cleanUrl,
+        registration.clientId,
+        registration.clientSecret,
+      ),
+      req.user.workspaceId,
     );
 
     // 3. Return the auth URL
@@ -783,6 +831,11 @@ router.get("/mastodon/callback", async (req, res) => {
       parsed.instanceUrl,
       tokenData,
     );
+    await attachWorkspaceToTokens({
+      userId: parsed.userId,
+      workspaceId: parsed.workspaceId,
+      provider: "mastodon",
+    });
     notifyAccountConnected(parsed.userId, "Mastodon", tokenData.username);
 
     console.log(`✅ [MASTODON-OAUTH] Successfully connected Mastodon account: @${tokenData.username} (${parsed.instanceUrl})`);
@@ -799,29 +852,13 @@ router.get("/mastodon/callback", async (req, res) => {
 
 router.get("/threads", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] Threads init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -829,10 +866,13 @@ router.get("/threads", async (req, res) => {
       );
     }
 
-    const state = threadsOAuth.makeState({
-      userId,
-      authUserId: jwt.decode(String(token))?.sub,
-    });
+    const state = withWorkspaceState(
+      threadsOAuth.makeState({
+        userId: ctx.userId,
+        authUserId: ctx.authUserId,
+      }),
+      ctx.workspaceId,
+    );
     const authUrl = threadsOAuth.getAuthorizationUrl(state);
     return res.redirect(authUrl);
   } catch (error) {
@@ -855,11 +895,21 @@ router.get("/threads/callback", async (req, res) => {
   try {
     const tokenData = await threadsOAuth.exchangeCodeForToken(code);
     await assertCanConnectTarget({
-      user: { userId: parsed.userId, authUserId: parsed.authUserId },
+      user: {
+        userId: parsed.userId,
+        authUserId: parsed.authUserId,
+        workspaceId: parsed.workspaceId,
+      },
       provider: "threads",
       accountId: tokenData.threadsUserId,
     });
     await threadsOAuth.storeTokens(parsed.userId, tokenData);
+    await attachWorkspaceToTokens({
+      userId: parsed.userId,
+      workspaceId: parsed.workspaceId,
+      provider: "threads",
+      accountId: tokenData.threadsUserId,
+    });
     notifyAccountConnected(parsed.userId, "Threads", tokenData.username);
 
     console.log(
@@ -878,29 +928,13 @@ router.get("/threads/callback", async (req, res) => {
 
 router.get("/x", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] X init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -914,7 +948,8 @@ router.get("/x", async (req, res) => {
 
     // Create state object with verifier
     const stateObj = {
-      userId,
+      userId: ctx.userId,
+      workspaceId: ctx.workspaceId,
       provider: "x",
       codeVerifier: verifier, // Store verifier here to use in callback
       nonce: crypto.randomUUID(),
@@ -967,6 +1002,11 @@ router.get("/x/callback", async (req, res) => {
     );
     console.log(" - Token exchange success!");
     await xOAuth.storeTokens(parsed.userId, tokenData);
+    await attachWorkspaceToTokens({
+      userId: parsed.userId,
+      workspaceId: parsed.workspaceId,
+      provider: "x",
+    });
     notifyAccountConnected(parsed.userId, "X (Twitter)", tokenData.username);
 
     console.log(`✅ [AUTH] X connected successfully for user ${parsed.userId}`);
@@ -983,29 +1023,13 @@ router.get("/x/callback", async (req, res) => {
 
 router.get("/reddit", async (req, res) => {
   try {
-    const { token } = req.query;
+    const { token, workspaceId: reqWorkspaceId } = req.query;
     if (!token)
       return res.redirect(`${CLIENT_URL}/dashboard?error=missing_token`);
 
-    let userId;
+    let ctx;
     try {
-      console.log(
-        `\n🔵 [AUTH] Reddit init for token: ${token?.substring(0, 20)}...`,
-      );
-      const {
-        data: { user },
-        error,
-      } = await supabase.auth.getUser(token);
-      if (error || !user) throw error || new Error("User not found");
-
-      const dbUser = await createOrUpdateUser(
-        user.email,
-        user.user_metadata?.full_name || user.email?.split("@")[0],
-        user.id,
-        user.user_metadata?.avatar_url,
-      );
-      userId = dbUser.id;
-      console.log(`✅ [AUTH] Token verified and synced for user: ${userId}`);
+      ctx = await resolveOAuthInitContext(token, reqWorkspaceId);
     } catch (e) {
       console.error("❌ [AUTH] Token verification failed:", e.message);
       return res.redirect(
@@ -1013,7 +1037,7 @@ router.get("/reddit", async (req, res) => {
       );
     }
 
-    const state = redditOAuth.makeState(userId);
+    const state = withWorkspaceState(redditOAuth.makeState(ctx.userId), ctx.workspaceId);
     const authUrl = redditOAuth.getAuthorizationUrl(state);
     return res.redirect(authUrl);
   } catch (error) {
@@ -1036,6 +1060,11 @@ router.get("/reddit/callback", async (req, res) => {
   try {
     const tokenData = await redditOAuth.exchangeCodeForToken(code);
     await redditOAuth.storeTokens(parsed.userId, tokenData);
+    await attachWorkspaceToTokens({
+      userId: parsed.userId,
+      workspaceId: parsed.workspaceId,
+      provider: "reddit",
+    });
 
     console.log(
       `✅ [AUTH] Reddit connected successfully for user ${parsed.userId}`,
@@ -1050,7 +1079,7 @@ router.get("/reddit/callback", async (req, res) => {
 });
 
 // LinkedIn manual connection with access token
-router.post("/linkedin/connect", authenticateUser, async (req, res) => {
+router.post("/linkedin/connect", authenticateUser, requireWorkspaceConnector, async (req, res) => {
   try {
     const { accessToken } = req.body;
     const userId = req.user.userId;
@@ -1074,6 +1103,11 @@ router.post("/linkedin/connect", authenticateUser, async (req, res) => {
       expiresIn: 5184000, // 60 days default
       userInfo,
     });
+    await attachWorkspaceToTokens({
+      userId,
+      workspaceId: req.user.workspaceId,
+      provider: "linkedin",
+    });
 
     res.json({
       success: true,
@@ -1094,11 +1128,13 @@ router.post("/linkedin/connect", authenticateUser, async (req, res) => {
 
 /* ---------------- PINTEREST BOARDS ---------------- */
 
-// Fetch live Pinterest boards for the authenticated user
+// Fetch live Pinterest boards for the authenticated user or active workspace
 router.get("/pinterest/boards", authenticateUser, async (req, res) => {
   try {
     const { accountId } = req.query;
-    const validTokenInfo = await pinterestOAuth.getValidAccessToken(req.user.userId, accountId);
+    const ownerUserId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
+    const validTokenInfo = await pinterestOAuth.getValidAccessToken(ownerUserId, accountId, workspaceId);
     if (!validTokenInfo || !validTokenInfo.accessToken) {
       return res.status(400).json({ success: false, error: "Pinterest account not connected" });
     }
@@ -1108,12 +1144,13 @@ router.get("/pinterest/boards", authenticateUser, async (req, res) => {
       boards = await pinterestOAuth.getBoards(validTokenInfo.accessToken);
     } catch (boardErr) {
       console.warn("⚠️ [PINTEREST] getBoards failed, checking stored boards in DB:", boardErr.message);
-      const { data: tokenRow } = await supabase
+      let tokQ = supabase
         .from("social_tokens")
         .select("pinterest_board_id, profile_data")
-        .eq("user_id", req.user.userId)
         .eq("provider", "pinterest")
-        .maybeSingle();
+        .limit(1);
+      tokQ = workspaceId ? tokQ.eq("workspace_id", workspaceId) : tokQ.eq("user_id", ownerUserId);
+      const { data: tokenRow } = await tokQ.maybeSingle();
 
       const storedBoards = tokenRow?.profile_data?.boards || [];
       if (storedBoards.length > 0) {
@@ -1143,14 +1180,16 @@ router.get("/pinterest/boards", authenticateUser, async (req, res) => {
 });
 
 // Create a new board on Pinterest
-router.post("/pinterest/boards", authenticateUser, async (req, res) => {
+router.post("/pinterest/boards", authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
     const { name, description, accountId } = req.body;
     if (!name || !name.trim()) {
       return res.status(400).json({ success: false, error: "Board name is required" });
     }
 
-    const validTokenInfo = await pinterestOAuth.getValidAccessToken(req.user.userId, accountId);
+    const ownerUserId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
+    const validTokenInfo = await pinterestOAuth.getValidAccessToken(ownerUserId, accountId, workspaceId);
     if (!validTokenInfo || !validTokenInfo.accessToken) {
       return res.status(400).json({ success: false, error: "Pinterest account not connected" });
     }
@@ -1159,12 +1198,13 @@ router.post("/pinterest/boards", authenticateUser, async (req, res) => {
 
     // Persist new board into database profile_data so it is immediately available
     try {
-      const { data: currentToken } = await supabase
+      let curTokQ = supabase
         .from("social_tokens")
         .select("id, profile_data")
-        .eq("user_id", req.user.userId)
         .eq("provider", "pinterest")
-        .maybeSingle();
+        .limit(1);
+      curTokQ = workspaceId ? curTokQ.eq("workspace_id", workspaceId) : curTokQ.eq("user_id", ownerUserId);
+      const { data: currentToken } = await curTokQ.maybeSingle();
 
       if (currentToken) {
         const existingBoards = currentToken.profile_data?.boards || [];
@@ -1208,6 +1248,9 @@ router.get("/me", authenticateUser, (req, res) => {
       userId: req.user.userId,
       email: req.user.email,
       name: req.user.name,
+      workspaceId: req.user.workspaceId,
+      workspaceRole: req.user.workspaceRole,
+      capabilities: req.user.capabilities,
     },
   });
 });
@@ -1240,12 +1283,17 @@ router.get("/pending-selection/:id", authenticateUser, async (req, res) => {
     }
     console.log(`FB: pending page selection fetched: ${req.params.id}`);
 
-    const userIds = [...new Set([req.user.userId, req.user.authUserId].filter(Boolean))];
-    const { data: existingRows, error: existingError } = await supabase
+    const activeWorkspaceId = pending.workspaceId || req.user.workspaceId || null;
+    const ownerUserId = req.user.workspaceOwnerId || req.user.userId;
+    const userIds = [...new Set([ownerUserId, req.user.userId, req.user.authUserId].filter(Boolean))];
+    let existingQuery = supabase
       .from("social_tokens")
       .select("account_id,page_id")
-      .in("user_id", userIds)
       .eq("provider", pending.provider);
+    existingQuery = activeWorkspaceId
+      ? existingQuery.eq("workspace_id", activeWorkspaceId)
+      : existingQuery.in("user_id", userIds);
+    const { data: existingRows, error: existingError } = await existingQuery;
 
     if (existingError) {
       console.warn("Error fetching existing social tokens:", existingError);
@@ -1256,9 +1304,10 @@ router.get("/pending-selection/:id", authenticateUser, async (req, res) => {
     let availableSlots = Number.MAX_SAFE_INTEGER;
 
     try {
-      const entitlements = await getEntitlements(req.user.authUserId || req.user.userId, req.user.email, req.token);
+      const entitlementOwnerId = req.user.workspaceOwnerId || req.user.authUserId || req.user.userId;
+      const entitlements = await getEntitlements(entitlementOwnerId, req.user.email, req.token);
       accountLimit = entitlements?.limits?.social_accounts ?? Infinity;
-      connectedCount = await getConnectedTargetCount(req.user.userId);
+      connectedCount = await getConnectedTargetCount(ownerUserId, activeWorkspaceId);
       availableSlots = Number.isFinite(accountLimit)
         ? Math.max(0, accountLimit - connectedCount)
         : Number.MAX_SAFE_INTEGER;
@@ -1292,7 +1341,7 @@ router.get("/pending-selection/:id", authenticateUser, async (req, res) => {
   }
 });
 
-router.post("/pending-selection/:id", authenticateUser, async (req, res) => {
+router.post("/pending-selection/:id", authenticateUser, requireWorkspaceConnector, async (req, res) => {
   try {
     const pending = pendingOAuthSelections.get(req.params.id);
     if (!pending || pending.expiresAt < Date.now()) {
@@ -1308,11 +1357,16 @@ router.post("/pending-selection/:id", authenticateUser, async (req, res) => {
       return res.status(400).json({ success: false, error: "Select at least one account." });
     }
 
-    const { data: existingRows, error: existingError } = await supabase
+    const activeWorkspaceId = pending.workspaceId || req.user.workspaceId || null;
+    const ownerUserId = req.user.workspaceOwnerId || req.user.userId;
+    let existingQuery = supabase
       .from("social_tokens")
       .select("account_id,page_id")
-      .eq("user_id", req.user.userId)
       .eq("provider", "facebook");
+    existingQuery = activeWorkspaceId
+      ? existingQuery.eq("workspace_id", activeWorkspaceId)
+      : existingQuery.eq("user_id", req.user.userId);
+    const { data: existingRows, error: existingError } = await existingQuery;
     if (existingError) throw existingError;
 
     const connectedIds = new Set(
@@ -1322,11 +1376,12 @@ router.post("/pending-selection/:id", authenticateUser, async (req, res) => {
         .map(String),
     );
     const newPages = pages.filter((page) => !connectedIds.has(String(page.pageId)));
-    const entitlements = await getEntitlements(req.user.authUserId || req.user.userId, req.user.email, req.token);
+    const entitlementOwnerId = req.user.workspaceOwnerId || req.user.authUserId || req.user.userId;
+    const entitlements = await getEntitlements(entitlementOwnerId, req.user.email, req.token);
     const accountLimit = entitlements.limits.social_accounts;
 
     if (Number.isFinite(accountLimit)) {
-      const used = await getConnectedTargetCount(req.user.userId);
+      const used = await getConnectedTargetCount(ownerUserId, activeWorkspaceId);
       if (used + newPages.length > accountLimit) {
         const error = new Error(`Your plan allows ${accountLimit} connected social account${accountLimit === 1 ? "" : "s"}. Deselect accounts or upgrade to connect more.`);
         error.code = "PLAN_LIMIT_REACHED";
@@ -1342,6 +1397,12 @@ router.post("/pending-selection/:id", authenticateUser, async (req, res) => {
       });
     }
     await facebookOAuth.storeTokens(req.user.userId, { ...pending.tokenData, pages });
+    await attachWorkspaceToTokens({
+      userId: req.user.userId,
+      workspaceId: pending.workspaceId || req.user.workspaceId,
+      provider: "facebook",
+      accountIds: pages.map((page) => String(page.pageId)),
+    });
     pendingOAuthSelections.delete(req.params.id);
     console.log(`FB: saved selected pages: ${pages.map((page) => page.pageId).join(", ")}`);
     res.json({ success: true });
@@ -1355,7 +1416,7 @@ router.post("/pending-selection/:id", authenticateUser, async (req, res) => {
 });
 
 /* ---------------- DISCONNECT (single clean route) ---------------- */
-router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
+router.delete("/disconnect/:provider", authenticateUser, requireWorkspaceConnector, async (req, res) => {
   try {
     const { provider } = req.params;
     const validProviders = [
@@ -1379,7 +1440,8 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
     }
 
     const { accountId } = req.query;
-    console.log(`[DISCONNECT] provider=${provider}, accountId=${accountId}, userId=${req.user.userId}`);
+    const workspaceId = req.user.workspaceId || null;
+    console.log(`[DISCONNECT] provider=${provider}, accountId=${accountId}, userId=${req.user.userId}, workspaceId=${workspaceId}`);
 
     if (provider === "instagram") {
       // Soft-disconnect: preserve automations, contacts, sessions, metrics
@@ -1391,8 +1453,8 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
           is_connected: false,
           token_status: "disconnected",
           updated_at: new Date().toISOString(),
-        })
-        .eq("user_id", req.user.userId);
+        });
+      igQuery = workspaceId ? igQuery.eq("workspace_id", workspaceId) : igQuery.eq("user_id", req.user.userId);
 
       if (accountId) {
         igQuery = igQuery.eq("id", accountId);
@@ -1410,8 +1472,8 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
         let tokenQuery = supabase
           .from("social_tokens")
           .delete()
-          .eq("user_id", req.user.userId)
           .eq("provider", "instagram");
+        tokenQuery = workspaceId ? tokenQuery.eq("workspace_id", workspaceId) : tokenQuery.eq("user_id", req.user.userId);
 
         if (disconnectedBusinessIds.length > 0) {
           tokenQuery = tokenQuery.in("account_id", disconnectedBusinessIds);
@@ -1437,7 +1499,7 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
       }
 
       // Invalidate memory & Redis caches immediately upon disconnect
-      clearTokensCache(req.user.userId);
+      clearTokensCache(req.user.userId, workspaceId);
       await invalidateInboxCache([req.user.userId, req.user.authUserId, req.user.id].filter(Boolean));
 
       if (accountId) {
@@ -1450,8 +1512,8 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
 
     let query = supabase
       .from("social_tokens")
-      .delete()
-      .eq("user_id", req.user.userId);
+      .delete();
+    query = workspaceId ? query.eq("workspace_id", workspaceId) : query.eq("user_id", req.user.userId);
 
     if (provider === "youtube") {
       query = query.in("provider", ["youtube", "google"]);
@@ -1468,7 +1530,7 @@ router.delete("/disconnect/:provider", authenticateUser, async (req, res) => {
     if (error) throw error;
 
     // Invalidate memory & Redis caches immediately upon disconnect
-    clearTokensCache(req.user.userId);
+    clearTokensCache(req.user.userId, workspaceId);
     await invalidateInboxCache([req.user.userId, req.user.authUserId, req.user.id].filter(Boolean));
 
     res.json({

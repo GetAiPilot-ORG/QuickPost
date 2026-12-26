@@ -155,28 +155,41 @@ async function syncUserToHub(opts) {
 const tokensCache = new Map();
 const TOKENS_CACHE_TTL_MS = 60 * 1000; // 60 seconds
 
-export function clearTokensCache(userId) {
-  if (userId) tokensCache.delete(userId);
-  else tokensCache.clear();
+export function clearTokensCache(userId, workspaceId = null) {
+  if (workspaceId) tokensCache.delete(`ws:${workspaceId}`);
+  if (userId) {
+    tokensCache.delete(userId);
+    tokensCache.delete(`user:${userId}`);
+  }
+  if (!userId && !workspaceId) tokensCache.clear();
+}
+
+function isMissingWorkspaceColumn(error) {
+  return /workspace_id/i.test(String(error?.message || '')) && (error?.code === '42703' || /does not exist|schema cache/i.test(String(error?.message || '')));
 }
 
 /**
- * Fetch social media tokens for a user (all providers)
+ * Fetch social media tokens for a user or workspace (all providers)
  * @param {string} userId
+ * @param {string|null} workspaceId
  * @returns {Object} { instagram, facebook, youtube, pinterest }
  */
-export async function getTokensForUser(userId) {
+export async function getTokensForUser(userId, workspaceId = null) {
   try {
     const now = Date.now();
-    const cached = tokensCache.get(userId);
+    const cacheKey = workspaceId ? `ws:${workspaceId}` : `user:${userId}`;
+    const cached = tokensCache.get(cacheKey);
     if (cached && (now - cached._cachedAt < TOKENS_CACHE_TTL_MS)) {
       return cached.data;
     }
 
-    const { data, error } = await supabase
-      .from('social_tokens')
-      .select('*')
-      .eq('user_id', userId);
+    let query = supabase.from('social_tokens').select('*');
+    query = workspaceId ? query.eq('workspace_id', workspaceId) : query.eq('user_id', userId);
+    let { data, error } = await query;
+
+    if (error && workspaceId && isMissingWorkspaceColumn(error)) {
+      ({ data, error } = await supabase.from('social_tokens').select('*').eq('user_id', userId));
+    }
 
     if (error) throw error;
     if (!data || data.length === 0) throw new Error('No tokens found for this user');
@@ -220,19 +233,27 @@ export async function getTokensForUser(userId) {
     } // End of for loop
 
     // Also fetch from instagram_accounts to support multiple IG accounts
-    const { data: igData, error: igError } = await supabase
+    let igQuery = supabase
       .from('instagram_accounts')
       .select('*')
-      .eq('user_id', userId)
       .eq('is_connected', true);
-      
+    igQuery = workspaceId ? igQuery.eq('workspace_id', workspaceId) : igQuery.eq('user_id', userId);
+    let { data: igData, error: igError } = await igQuery;
+    if (igError && workspaceId && isMissingWorkspaceColumn(igError)) {
+      ({ data: igData, error: igError } = await supabase
+        .from('instagram_accounts')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('is_connected', true));
+    }
+
     if (!igError && igData) {
       tokens.instagramAccounts = igData;
     } else {
       tokens.instagramAccounts = [];
     }
 
-    tokensCache.set(userId, { data: tokens, _cachedAt: Date.now() });
+    tokensCache.set(cacheKey, { data: tokens, _cachedAt: Date.now() });
     return tokens;
   } catch (err) {
     console.error('💥 [SUPABASE] getTokensForUser error:', err?.message || err);
@@ -369,14 +390,23 @@ export async function createOrUpdateUser(email, name, externalId = null, profile
  */
 export async function getConnectedAccounts(userOrId) {
   try {
+    const workspaceId = typeof userOrId === 'object' ? userOrId?.workspaceId || null : null;
     const userIds = typeof userOrId === 'string'
       ? [userOrId].filter(Boolean)
-      : [userOrId?.userId].filter(Boolean);
+      : [userOrId?.workspaceOwnerId || userOrId?.userId].filter(Boolean);
 
-    const { data, error } = await supabase
+    let tokenQuery = supabase
       .from('social_tokens')
-      .select('id, provider, updated_at, token_expiry, expires_at, page_id, instagram_business_id, account_id, bluesky_did, bluesky_handle, profile_data, mastodon_instance, username, pinterest_board_id')
-      .in('user_id', userIds);
+      .select('id, provider, updated_at, token_expiry, expires_at, page_id, instagram_business_id, account_id, bluesky_did, bluesky_handle, profile_data, mastodon_instance, username, pinterest_board_id');
+    tokenQuery = workspaceId ? tokenQuery.eq('workspace_id', workspaceId) : tokenQuery.in('user_id', userIds);
+
+    let { data, error } = await tokenQuery;
+    if (error && workspaceId && isMissingWorkspaceColumn(error)) {
+      ({ data, error } = await supabase
+        .from('social_tokens')
+        .select('id, provider, updated_at, token_expiry, expires_at, page_id, instagram_business_id, account_id, bluesky_did, bluesky_handle, profile_data, mastodon_instance, username, pinterest_board_id')
+        .in('user_id', userIds));
+    }
 
     console.log(`\n📊 [SUPABASE] Raw social_tokens for user ${userIds.join(',')}:`, data?.map(d => d.provider));
 
@@ -416,11 +446,22 @@ export async function getConnectedAccounts(userOrId) {
     }
 
     // Fetch multiple instagram accounts
-    const { data: igData } = await supabase
+    let igAccountsQuery = supabase
       .from('instagram_accounts')
       .select('id, instagram_business_account_id, instagram_username, profile_picture_url, token_expires_at, updated_at')
-      .in('user_id', userIds)
       .eq('is_connected', true);
+    igAccountsQuery = workspaceId
+      ? igAccountsQuery.eq('workspace_id', workspaceId)
+      : igAccountsQuery.in('user_id', userIds);
+
+    let { data: igData, error: igError } = await igAccountsQuery;
+    if (igError && workspaceId && isMissingWorkspaceColumn(igError)) {
+      ({ data: igData } = await supabase
+        .from('instagram_accounts')
+        .select('id, instagram_business_account_id, instagram_username, profile_picture_url, token_expires_at, updated_at')
+        .in('user_id', userIds)
+        .eq('is_connected', true));
+    }
 
     if (igData && igData.length > 0) {
       result.instagramAccounts = igData.map(acc => ({

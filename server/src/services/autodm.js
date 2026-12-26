@@ -274,9 +274,18 @@ function isUuid(value) {
 function getUserIds(userOrId) {
   const ids = typeof userOrId === 'string'
     ? [userOrId]
-    : [userOrId?.userId, userOrId?.authUserId];
+    : [userOrId?.userId, userOrId?.authUserId, userOrId?.workspaceOwnerId];
 
   return [...new Set(ids.filter(isUuid))];
+}
+
+function getWorkspaceId(userOrId) {
+  if (!userOrId || typeof userOrId === 'string') return null;
+  return isUuid(userOrId.workspaceId) ? userOrId.workspaceId : null;
+}
+
+function isMissingWorkspaceColumnError(error) {
+  return /workspace_id|column .* does not exist/i.test(String(error?.message || ''));
 }
 
 function getPrimaryUserId(user) {
@@ -298,16 +307,26 @@ function sortByMetricDateDesc(rows = []) {
 }
 
 async function getOwnedInstagramAccountIds(autoDMSupabase, user, { includeDisconnected = true } = {}) {
+  const workspaceId = getWorkspaceId(user);
   let query = autoDMSupabase
     .from('instagram_accounts')
-    .select('id')
-    .in('user_id', getUserIds(user));
+    .select('id');
+
+  query = workspaceId ? query.eq('workspace_id', workspaceId) : query.in('user_id', getUserIds(user));
 
   if (!includeDisconnected) {
     query = query.eq('is_connected', true);
   }
 
-  const { data, error } = await query;
+  let { data, error } = await query;
+  if (error && workspaceId && isMissingWorkspaceColumnError(error)) {
+    let fallbackQuery = autoDMSupabase
+      .from('instagram_accounts')
+      .select('id')
+      .in('user_id', getUserIds(user));
+    if (!includeDisconnected) fallbackQuery = fallbackQuery.eq('is_connected', true);
+    ({ data, error } = await fallbackQuery);
+  }
   if (error) {
     throw new Error(`Failed loading owned Instagram accounts: ${error.message}`);
   }
@@ -398,7 +417,11 @@ export async function startAutoDMInstagramOAuth(user, frontendUrl, authHeader, f
       'Content-Type': 'application/json',
       Authorization: token,
     },
-    body: JSON.stringify({ frontendUrl, forceReconnect }),
+    body: JSON.stringify({
+      frontendUrl,
+      forceReconnect,
+      ...(user?.workspaceId ? { workspaceId: user.workspaceId } : {}),
+    }),
   });
 
   const payload = await response.json().catch(async () => {
@@ -526,20 +549,35 @@ export async function importInstagramAccountToAutoDM(user, targetInstagramAccoun
       targetInstagramAccountId;
   }
 
+  const workspaceId = getWorkspaceId(user);
   let query = supabase
     .from('social_tokens')
     .select('access_token, token_expiry, instagram_business_id, page_id, username, profile_data')
-    .in('user_id', userIds)
     .eq('provider', 'instagram')
     .order('updated_at', { ascending: false });
+
+  query = workspaceId ? query.eq('workspace_id', workspaceId) : query.in('user_id', userIds);
 
   if (targetSocialInstagramId) {
     query = query.or(`instagram_business_id.eq.${targetSocialInstagramId},page_id.eq.${targetSocialInstagramId}`);
   }
 
-  const { data: socialInstagram, error: socialError } = await query
+  let { data: socialInstagram, error: socialError } = await query
     .limit(1)
     .maybeSingle();
+
+  if (socialError && workspaceId && isMissingWorkspaceColumnError(socialError)) {
+    let fallbackQuery = supabase
+      .from('social_tokens')
+      .select('access_token, token_expiry, instagram_business_id, page_id, username, profile_data')
+      .in('user_id', userIds)
+      .eq('provider', 'instagram')
+      .order('updated_at', { ascending: false });
+    if (targetSocialInstagramId) {
+      fallbackQuery = fallbackQuery.or(`instagram_business_id.eq.${targetSocialInstagramId},page_id.eq.${targetSocialInstagramId}`);
+    }
+    ({ data: socialInstagram, error: socialError } = await fallbackQuery.limit(1).maybeSingle());
+  }
 
   if (socialError) {
     throw new Error(`Failed to read Social Pilot Instagram connection: ${socialError.message}`);
@@ -585,6 +623,7 @@ export async function importInstagramAccountToAutoDM(user, targetInstagramAccoun
 
   const upsertPayload = {
     user_id: primaryUserId,
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
     instagram_user_id: socialInstagram.instagram_business_id,
     instagram_business_account_id: socialInstagram.instagram_business_id,
     username: liveProfile?.username || socialInstagram.username || profile.username || `ig_${socialInstagram.instagram_business_id}`,
@@ -609,11 +648,20 @@ export async function importInstagramAccountToAutoDM(user, targetInstagramAccoun
     updated_at: new Date().toISOString(),
   };
 
-  const { data, error } = await autoDMSupabase
+  let { data, error } = await autoDMSupabase
     .from('instagram_accounts')
     .upsert(upsertPayload, { onConflict: 'user_id,instagram_business_account_id' })
     .select('*')
     .single();
+
+  if (error && workspaceId && isMissingWorkspaceColumnError(error)) {
+    const { workspace_id: _ignoredWs, ...fallbackUpsert } = upsertPayload;
+    ({ data, error } = await autoDMSupabase
+      .from('instagram_accounts')
+      .upsert(fallbackUpsert, { onConflict: 'user_id,instagram_business_account_id' })
+      .select('*')
+      .single());
+  }
 
   if (error) {
     throw new Error(`Failed to import Instagram account into AutoDM: ${error.message}`);
@@ -647,22 +695,56 @@ export async function importInstagramAccountToAutoDM(user, targetInstagramAccoun
 export async function getAutoDMStatus(user) {
   const autoDMSupabase = getAutoDMSupabaseAdmin();
   const userIds = getUserIds(user);
+  const workspaceId = getWorkspaceId(user);
 
-  let [{ data: accounts, error: accountsError }, { data: socialTokens, error: socialError }] =
-    await Promise.all([
-      autoDMSupabase
+  const accQuery = workspaceId
+    ? autoDMSupabase
+        .from('instagram_accounts')
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .eq('is_connected', true)
+        .order('created_at', { ascending: false })
+    : autoDMSupabase
         .from('instagram_accounts')
         .select('*')
         .in('user_id', userIds)
         .eq('is_connected', true)
-        .order('created_at', { ascending: false }),
-      supabase
+        .order('created_at', { ascending: false });
+
+  const tokQuery = workspaceId
+    ? supabase
+        .from('social_tokens')
+        .select('access_token, token_expiry, instagram_business_id, page_id, username, profile_data, provider')
+        .eq('workspace_id', workspaceId)
+        .eq('provider', 'instagram')
+        .order('updated_at', { ascending: false })
+    : supabase
         .from('social_tokens')
         .select('access_token, token_expiry, instagram_business_id, page_id, username, profile_data, provider')
         .in('user_id', userIds)
         .eq('provider', 'instagram')
-        .order('updated_at', { ascending: false })
-    ]);
+        .order('updated_at', { ascending: false });
+
+  let [{ data: accounts, error: accountsError }, { data: socialTokens, error: socialError }] =
+    await Promise.all([accQuery, tokQuery]);
+
+  if (workspaceId && ((accountsError && isMissingWorkspaceColumnError(accountsError)) || (socialError && isMissingWorkspaceColumnError(socialError)))) {
+    [{ data: accounts, error: accountsError }, { data: socialTokens, error: socialError }] =
+      await Promise.all([
+        autoDMSupabase
+          .from('instagram_accounts')
+          .select('*')
+          .in('user_id', userIds)
+          .eq('is_connected', true)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('social_tokens')
+          .select('access_token, token_expiry, instagram_business_id, page_id, username, profile_data, provider')
+          .in('user_id', userIds)
+          .eq('provider', 'instagram')
+          .order('updated_at', { ascending: false }),
+      ]);
+  }
 
   if (accountsError) {
     throw new Error(`Failed to load AutoDM accounts: ${accountsError.message}`);
@@ -835,15 +917,28 @@ function cleanAutomationPayload(payload = {}, user, { includeUserId = true } = {
 
 async function insertAutomationWithUserFallback(autoDMSupabase, payload, user) {
   const { user_id, ...basePayload } = payload;
+  const workspaceId = getWorkspaceId(user);
   const candidateUserIds = [...new Set([user_id, ...getUserIds(user)].filter(Boolean))];
   let lastError = null;
 
   for (const candidateUserId of candidateUserIds) {
-    const { data, error } = await autoDMSupabase
+    const insertBody = workspaceId
+      ? { ...basePayload, workspace_id: workspaceId, user_id: candidateUserId }
+      : { ...basePayload, user_id: candidateUserId };
+
+    let { data, error } = await autoDMSupabase
       .from('automations')
-      .insert({ ...basePayload, user_id: candidateUserId })
+      .insert(insertBody)
       .select('*')
       .single();
+
+    if (error && workspaceId && isMissingWorkspaceColumnError(error)) {
+      ({ data, error } = await autoDMSupabase
+        .from('automations')
+        .insert({ ...basePayload, user_id: candidateUserId })
+        .select('*')
+        .single());
+    }
 
     if (!error) return data;
 

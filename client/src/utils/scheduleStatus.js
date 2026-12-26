@@ -1,5 +1,6 @@
 export const PENDING_SCHEDULE_STATUSES = ['scheduled', 'queued', 'processing'];
 const COLORS = {
+  draft: { label: 'Draft', color: 'bg-[#f5f5f4] text-[#44403c] border-[#d6d3d1]' },
   scheduled: { label: 'Scheduled', color: 'bg-[#eff6ff] text-[#1d4ed8] border-[#bfdbfe]' },
   queued: { label: 'Queued', color: 'bg-[#eef2ff] text-[#4338ca] border-[#c7d2fe]' },
   processing: { label: 'Publishing', color: 'bg-[#fffbeb] text-[#92400e] border-[#fde68a]' },

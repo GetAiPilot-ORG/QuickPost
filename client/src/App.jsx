@@ -20,7 +20,9 @@ import { useAuth } from './context/AuthContext';
 import AuthPage from './components/AuthPage';
 import AuthCallback from './components/AuthCallback';
 import SSOPage from './pages/SSOPage';
+import InviteAcceptPage from './pages/InviteAcceptPage';
 import DashboardLayout from './components/DashboardLayout';
+import { WorkspaceProvider } from './context/WorkspaceContext';
 import { NotFoundPage } from './components/ui/404-page-not-found';
 
 // ── Lazy imports (loaded on demand) ──
@@ -43,6 +45,8 @@ const YouTubeManagerPage = lazy(() => import('./pages/YouTubeManagerPage'));
 const TrendFeedPage = lazy(() => import('./pages/TrendFeedPage'));
 const SocialInboxPage = lazy(() => import('./pages/SocialInboxPage'));
 const DocsGuidePage = lazy(() => import('./pages/DocsGuidePage'));
+const ReviewInboxPage = lazy(() => import('./pages/ReviewInboxPage'));
+const WorkspaceSettingsPage = lazy(() => import('./pages/WorkspaceSettingsPage'));
 
 // ── AutoDM workspace ──
 const AutoDMLayout = lazy(() => import('./pages/auto-dm/AutoDMLayout'));
@@ -94,13 +98,20 @@ function AppContent() {
         path="/login"
         element={
           isAuthenticated
-            ? localStorage.getItem('qp_onboarding_done')
-              ? <Navigate to="/dashboard" replace />
-              : <Navigate to="/onboarding" replace />
+            ? (() => {
+                const pendingInvite = sessionStorage.getItem('qp_pending_invite_url');
+                if (pendingInvite && /^\/invite(?:\?|$)/.test(pendingInvite)) {
+                  return <Navigate to={pendingInvite} replace />;
+                }
+                return localStorage.getItem('qp_onboarding_done')
+                  ? <Navigate to="/dashboard" replace />
+                  : <Navigate to="/onboarding" replace />;
+              })()
             : <AuthPage />
         }
       />
 
+      <Route path="/invite" element={<InviteAcceptPage />} />
       <Route path="/auth/callback" element={<AuthCallback />} />
       <Route path="/social-sso" element={<SSOPage />} />
       <Route
@@ -126,6 +137,8 @@ function AppContent() {
         <Route path="youtube" element={<YouTubeManagerPage />} />
         <Route path="trends" element={<TrendFeedPage />} />
         <Route path="inbox" element={<SocialInboxPage />} />
+        <Route path="review" element={<ReviewInboxPage />} />
+        <Route path="settings" element={<WorkspaceSettingsPage />} />
         <Route path="docs" element={<DocsGuidePage />} />
         <Route path="guide" element={<DocsGuidePage />} />
         <Route path="connect" element={<Navigate to="/connect" replace />} />
@@ -155,9 +168,10 @@ function App() {
   return (
     <ErrorBoundary>
       <AuthProvider>
-        <DialogProvider>
-          <UploadJobProvider>
-            <BrowserRouter>
+        <WorkspaceProvider>
+          <DialogProvider>
+            <UploadJobProvider>
+              <BrowserRouter>
               <MaintenanceGuard productKey="social_pilot">
                 <Suspense fallback={<PageLoader />}>
                   <AppContent />
@@ -170,6 +184,7 @@ function App() {
             </BrowserRouter>
           </UploadJobProvider>
         </DialogProvider>
+      </WorkspaceProvider>
       </AuthProvider>
     </ErrorBoundary>
   );

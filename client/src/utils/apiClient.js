@@ -5,6 +5,38 @@ import { supabase } from '../lib/supabase';
 // In production, use the full API URL from the env.
 const API_BASE_URL = import.meta.env.DEV ? '' : (import.meta.env.VITE_API_URL || '');
 
+const ACTIVE_WORKSPACE_KEY = 'qp_active_workspace_id';
+
+export function getActiveWorkspaceId() {
+  try {
+    return localStorage.getItem(ACTIVE_WORKSPACE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveWorkspaceId(workspaceId) {
+  try {
+    if (workspaceId) {
+      localStorage.setItem(ACTIVE_WORKSPACE_KEY, String(workspaceId));
+    } else {
+      localStorage.removeItem(ACTIVE_WORKSPACE_KEY);
+    }
+  } catch {}
+}
+
+export function buildOAuthUrl(endpoint, token, extraParams = {}) {
+  const apiUrl = import.meta.env.DEV ? '' : (import.meta.env.VITE_API_URL || '');
+  const qs = new URLSearchParams();
+  if (token) qs.set('token', token);
+  const wsId = getActiveWorkspaceId();
+  if (wsId) qs.set('workspaceId', wsId);
+  Object.entries(extraParams || {}).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+  });
+  return `${apiUrl}/api/auth/${endpoint}?${qs.toString()}`;
+}
+
 // Create axios instance with base configuration
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
@@ -149,6 +181,10 @@ apiClient.interceptors.request.use(
         config.headers.Authorization = `Bearer ${token}`;
       } else {
         delete config.headers.Authorization;
+      }
+      const workspaceId = getActiveWorkspaceId();
+      if (workspaceId && !config.headers['X-Workspace-Id']) {
+        config.headers['X-Workspace-Id'] = workspaceId;
       }
     } catch (err) {
       console.error('[apiClient] Error attaching auth header:', err);

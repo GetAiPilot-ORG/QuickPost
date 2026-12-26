@@ -1,5 +1,5 @@
 import express from 'express';
-import { clearTerminalJobsForUser, deleteJob, getJob, getJobsForUser } from '../services/jobQueue.js';
+import { canAccessJob, clearTerminalJobsForUser, deleteJob, getJob, getJobsForUser } from '../services/jobQueue.js';
 import { authenticateUser } from '../middleware/authenticateUser.js';
 import supabase from '../services/supabase.js';
 
@@ -7,12 +7,11 @@ const router = express.Router();
 
 /**
  * GET /api/jobs
- * List all jobs for the authenticated user (newest first, limited to last 20).
+ * List all jobs for the authenticated user or active workspace (newest first, limited to last 20).
  */
 router.get('/jobs', authenticateUser, (req, res) => {
   try {
-    const userId = req.user.userId;
-    const allJobs = getJobsForUser(userId).slice(0, 20);
+    const allJobs = getJobsForUser(req.user).slice(0, 20);
 
     return res.json({
       success: true,
@@ -31,12 +30,12 @@ router.get('/jobs', authenticateUser, (req, res) => {
 router.get('/jobs/:jobId', authenticateUser, async (req, res) => {
   try {
     const { jobId } = req.params;
-    const userId = req.user.userId;
+    const ownerOrUserId = req.user.workspaceOwnerId || req.user.userId;
 
     const job = getJob(jobId);
 
     if (!job) {
-      const recoveredJob = await recoverJobFromBroadcast(userId, jobId);
+      const recoveredJob = await recoverJobFromBroadcast(ownerOrUserId, jobId, req.user.workspaceId || null);
       if (recoveredJob) {
         return res
           .set('Cache-Control', 'no-store')
@@ -46,8 +45,8 @@ router.get('/jobs/:jobId', authenticateUser, async (req, res) => {
       return res.status(404).json({ success: false, error: 'Job not found or expired' });
     }
 
-    // Security: only allow the owning user to see their job
-    if (job.userId !== userId) {
+    // Security: only allow the job creator or same workspace members to see the job
+    if (!canAccessJob(job, req.user)) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
 
@@ -62,7 +61,7 @@ router.get('/jobs/:jobId', authenticateUser, async (req, res) => {
 
 router.delete('/jobs', authenticateUser, (req, res) => {
   try {
-    const removed = clearTerminalJobsForUser(req.user.userId);
+    const removed = clearTerminalJobsForUser(req.user);
     return res.json({ success: true, removed });
   } catch (err) {
     console.error('❌ [JOBS_ROUTE] DELETE /jobs error:', err);
@@ -72,7 +71,7 @@ router.delete('/jobs', authenticateUser, (req, res) => {
 
 router.delete('/jobs/:jobId', authenticateUser, (req, res) => {
   try {
-    const removed = deleteJob(req.params.jobId, req.user.userId);
+    const removed = deleteJob(req.params.jobId, req.user);
     return res.json({ success: true, removed });
   } catch (err) {
     console.error('❌ [JOBS_ROUTE] DELETE /jobs/:jobId error:', err);
@@ -80,10 +79,10 @@ router.delete('/jobs/:jobId', authenticateUser, (req, res) => {
   }
 });
 
-async function recoverJobFromBroadcast(userId, jobId) {
+async function recoverJobFromBroadcast(userId, jobId, workspaceId = null) {
   const record =
-    (await findBroadcastByJobId(userId, jobId, 'sourceJobId')) ||
-    (await findBroadcastByJobId(userId, jobId, 'source_job_id'));
+    (await findBroadcastByJobId(userId, jobId, 'sourceJobId', workspaceId)) ||
+    (await findBroadcastByJobId(userId, jobId, 'source_job_id', workspaceId));
 
   if (!record) return null;
 
@@ -136,11 +135,12 @@ async function recoverJobFromBroadcast(userId, jobId) {
   };
 }
 
-async function findBroadcastByJobId(userId, jobId, jsonKey) {
-  const { data, error } = await supabase
+async function findBroadcastByJobId(userId, jobId, jsonKey, workspaceId = null) {
+  let query = supabase
     .from('broadcasts')
-    .select('*')
-    .eq('user_id', userId)
+    .select('*');
+  query = workspaceId ? query.eq('workspace_id', workspaceId) : query.eq('user_id', userId);
+  const { data, error } = await query
     .filter(`platform_data->>${jsonKey}`, 'eq', jobId)
     .order('created_at', { ascending: false })
     .limit(1)

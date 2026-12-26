@@ -227,25 +227,34 @@ class GoogleOAuthService {
    * @param {string} userId - User's UUID
    * @returns {Promise<string>} Valid access token
    */
-  async getValidAccessToken(userId, accountId = null) {
+  async getValidAccessToken(userId, accountId = null, workspaceId = null) {
     try {
       console.log(
         `🔍 [GOOGLE_OAUTH] Fetching tokens for user ${userId} from DB...`,
       );
-      let query = supabase
-        .from("social_tokens")
-        .select("*")
-        .eq("user_id", userId)
-        .in("provider", ["youtube", "google"]);
-      if (accountId) {
-        const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(accountId);
-        if (isUUID) {
-          query = query.or(`id.eq.${accountId},account_id.eq.${accountId}`);
-        } else {
-          query = query.eq("account_id", accountId);
+      const buildQuery = (useWorkspace) => {
+        let query = supabase
+          .from("social_tokens")
+          .select("*")
+          .in("provider", ["youtube", "google"]);
+        query = useWorkspace && workspaceId
+          ? query.eq("workspace_id", workspaceId)
+          : query.eq("user_id", userId);
+        if (accountId) {
+          const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(accountId);
+          if (isUUID) {
+            query = query.or(`id.eq.${accountId},account_id.eq.${accountId}`);
+          } else {
+            query = query.eq("account_id", accountId);
+          }
         }
+        return query.limit(1).maybeSingle();
+      };
+
+      let { data, error } = await buildQuery(Boolean(workspaceId));
+      if (!data && workspaceId) {
+        ({ data, error } = await buildQuery(false));
       }
-      const { data, error } = await query.limit(1).maybeSingle();
       console.log("✅ [GOOGLE_OAUTH] DB fetch complete. Token found:", !!data);
 
       if (error || !data) {
@@ -284,8 +293,7 @@ class GoogleOAuthService {
               : data.token_expiry,
             updated_at: new Date().toISOString(),
           })
-          .eq("id", data.id)
-          .eq("user_id", userId);
+          .eq("id", data.id);
 
         return refreshed.accessToken;
       }

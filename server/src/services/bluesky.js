@@ -360,4 +360,101 @@ async function deleteBlueskyPost(accessJwt, did, rkey) {
   }
 }
 
-export { postToBluesky, uploadMedia as uploadImage, getBlueskyProfile, deleteBlueskyPost };
+const PUBLIC_BLUESKY_API_URL = 'https://public.api.bsky.app/xrpc';
+
+function findDeepestReplyPost(node) {
+  let latest = node?.post || null;
+  if (!latest || !Array.isArray(node?.replies) || node.replies.length === 0) return latest;
+
+  const sortedChildren = [...node.replies]
+    .filter((child) => child?.post?.uri && child?.post?.cid)
+    .sort((a, b) => new Date(a.post.record?.createdAt || a.post.indexedAt || 0) - new Date(b.post.record?.createdAt || b.post.indexedAt || 0));
+
+  for (const child of sortedChildren) {
+    const candidate = findDeepestReplyPost(child);
+    if (
+      candidate &&
+      new Date(candidate.record?.createdAt || candidate.indexedAt || 0) >=
+        new Date(latest.record?.createdAt || latest.indexedAt || 0)
+    ) {
+      latest = candidate;
+    }
+  }
+  return latest;
+}
+
+/**
+ * Reply to a Bluesky post or comment thread by AT URI
+ * @param {string} accessJwt - Access token
+ * @param {string} did - Replying account DID
+ * @param {string} targetUri - Target comment/post at:// URI
+ * @param {string} text - Reply text (max 300 chars)
+ * @returns {Promise<Object>} Created reply info
+ */
+async function replyToBlueskyPost(accessJwt, did, targetUri, text) {
+  if (!accessJwt || !did || !targetUri || !text) {
+    throw new Error('Missing Bluesky reply parameters');
+  }
+
+  let processedText = String(text).trim();
+  if (processedText.length > 300) {
+    processedText = `${processedText.substring(0, 297)}...`;
+  }
+
+  const threadRes = await axios.get(`${PUBLIC_BLUESKY_API_URL}/app.bsky.feed.getPostThread`, {
+    params: { uri: targetUri, depth: 6 },
+    timeout: 8000,
+  });
+
+  const targetNode = threadRes.data?.thread;
+  const targetPost = targetNode?.post;
+  if (!targetPost?.uri || !targetPost?.cid) {
+    throw new Error('Target Bluesky post/comment not found');
+  }
+
+  const rootRef = targetPost.record?.reply?.root?.uri && targetPost.record?.reply?.root?.cid
+    ? { uri: targetPost.record.reply.root.uri, cid: targetPost.record.reply.root.cid }
+    : { uri: targetPost.uri, cid: targetPost.cid };
+
+  const parentPost = findDeepestReplyPost(targetNode) || targetPost;
+  const parentRef = { uri: parentPost.uri, cid: parentPost.cid };
+
+  const record = {
+    $type: 'app.bsky.feed.post',
+    text: processedText,
+    createdAt: new Date().toISOString(),
+    reply: {
+      root: rootRef,
+      parent: parentRef,
+    },
+  };
+
+  const facets = extractFacets(processedText);
+  if (facets) record.facets = facets;
+
+  const response = await axios.post(
+    `${BLUESKY_API_URL}/com.atproto.repo.createRecord`,
+    {
+      repo: did,
+      collection: 'app.bsky.feed.post',
+      record,
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${accessJwt}`,
+        'Content-Type': 'application/json',
+      },
+      timeout: 8000,
+    }
+  );
+
+  return {
+    success: true,
+    uri: response.data.uri,
+    cid: response.data.cid,
+    postUrl: constructPostUrl(did, response.data.uri),
+    platform: 'Bluesky',
+  };
+}
+
+export { postToBluesky, uploadMedia as uploadImage, getBlueskyProfile, deleteBlueskyPost, replyToBlueskyPost };

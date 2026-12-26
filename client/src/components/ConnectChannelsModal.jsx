@@ -27,6 +27,7 @@ const platforms = [
 
 export default function ConnectChannelsModal() {
   const { connectedAccounts, refreshAccounts } = useAuth();
+  const ws = window.location?.pathname || "";
   const [visible, setVisible] = useState(false);
   const [showBlueskyModal, setShowBlueskyModal] = useState(false);
   const [showPinterestModal, setShowPinterestModal] = useState(false);
@@ -39,13 +40,20 @@ export default function ConnectChannelsModal() {
     localStorage.removeItem("qp_channels_skipped");
     const skipped = sessionStorage.getItem(SESSION_KEY);
     if (skipped) return;
+    if (
+      ws.startsWith("/dashboard/settings") ||
+      ws.startsWith("/dashboard/review") ||
+      ws.startsWith("/invite")
+    ) {
+      return;
+    }
 
     const hasAnyConnected = Object.values(connectedAccounts).some((a) => a?.connected);
     if (!hasAnyConnected) {
       const t = setTimeout(() => setVisible(true), 800);
       return () => clearTimeout(t);
     }
-  }, [connectedAccounts]);
+  }, [connectedAccounts, ws]);
 
   const dismiss = () => {
     setVisible(false);
@@ -68,8 +76,9 @@ export default function ConnectChannelsModal() {
     }
     if (type === "oauth") {
       if (!token) return;
+      const wsId = localStorage.getItem("qp_active_workspace_id");
       const apiUrl = import.meta.env.VITE_API_URL || "";
-      window.location.href = `${apiUrl}/api/auth/${id}?token=${token}`;
+      window.location.href = `${apiUrl}/api/auth/${id}?token=${token}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ""}`;
       return;
     }
     if (type === "modal-linkedin")  { setShowLinkedInModal(true);  return; }
@@ -202,8 +211,9 @@ export default function ConnectChannelsModal() {
           onProceed={() => {
             setShowFacebookModal(false);
             const token = getToken();
+            const wsId = localStorage.getItem("qp_active_workspace_id");
             const apiUrl = import.meta.env.VITE_API_URL || "";
-            if (token) window.location.href = `${apiUrl}/api/auth/facebook?token=${token}`;
+            if (token) window.location.href = `${apiUrl}/api/auth/facebook?token=${token}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ""}`;
           }}
         />
       )}

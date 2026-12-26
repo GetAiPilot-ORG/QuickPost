@@ -31,6 +31,7 @@ import { PENDING_SCHEDULE_STATUSES, scheduleStatus, scheduleCountdown, localSche
 import { Skeleton } from "boneyard-js/react";
 import { useDialog } from "../context/DialogContext";
 import { useAuth } from "../context/AuthContext";
+import { useWorkspace } from "../context/WorkspaceContext";
 
 // ─── Platform icon helper ────────────────────────────────────────────────────
 function getPlatformIcon(id) {
@@ -58,6 +59,12 @@ function getPlatformIcon(id) {
 
 // ─── Status badge config ─────────────────────────────────────────────────────
 const STATUS_CONFIG = {
+  draft: {
+    label: "Draft",
+    color: "bg-stone-100 text-stone-700 border-stone-300",
+    icon: Edit3,
+    pulse: false,
+  },
   scheduled: {
     label: "Scheduled",
     color: "bg-blue-50 text-blue-700 border-blue-200",
@@ -142,10 +149,24 @@ function QueueThumb({ post, onPreview }) {
 }
 
 // ─── Queue Card ───────────────────────────────────────────────────────────────
-function QueueCard({ post, onCancel, onRetry, onRefresh, autoEditId }) {
+function QueueCard({
+  post,
+  onCancel,
+  onRetry,
+  onRefresh,
+  autoEditId,
+  canEdit = true,
+  canApprove = false,
+  pendingReview = null,
+  requireReview = false,
+  onRequestReview,
+  onDecideReview,
+}) {
   const { confirm, alert } = useDialog();
   const [expanded, setExpanded] = useState(post.id === autoEditId);
   const [editing, setEditing] = useState(post.id === autoEditId);
+  const [changesOpen, setChangesOpen] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState("");
 
   useEffect(() => {
     if (post.id === autoEditId) {
@@ -241,6 +262,21 @@ function QueueCard({ post, onCancel, onRetry, onRefresh, autoEditId }) {
             })}
           </div>
           {post.status === 'failed' && post.last_error && <p title={cleanError(post.last_error)} className="mt-1 truncate text-xs text-red-600">{cleanError(post.last_error)}</p>}
+          {post.approval_status === 'pending' && (
+            <span className="mt-1 inline-block rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+              Awaiting Approval
+            </span>
+          )}
+          {post.approval_status === 'approved' && (
+            <span className="mt-1 inline-block rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-900">
+              Client Approved
+            </span>
+          )}
+          {post.approval_status === 'changes_requested' && (
+            <span className="mt-1 inline-block rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-900">
+              Changes Requested
+            </span>
+          )}
         </div>
         <div className="scheduled-row-time text-xs">
           <p className="font-semibold tabular-nums text-gray-800">{post.scheduled_for && Number.isFinite(Date.parse(post.scheduled_for)) ? new Date(post.scheduled_for).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '—'}</p>
@@ -250,7 +286,51 @@ function QueueCard({ post, onCancel, onRetry, onRefresh, autoEditId }) {
         {/* Actions */}
         <div className="scheduled-row-actions flex items-center justify-end gap-1">
           <button type="button" onClick={() => setPreviewOpen(true)} className="rounded-md px-2 py-2 text-xs font-medium text-gray-700 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black">Preview</button>
-          {post.status === "scheduled" && (
+          {canEdit && onRequestReview && !['pending', 'approved'].includes(post.approval_status) && (post.status === "draft" || (post.status === "scheduled" && requireReview)) && (
+            <button
+              type="button"
+              disabled={actionLoading === "review"}
+              onClick={async () => {
+                setActionLoading("review");
+                try {
+                  await onRequestReview(post.id);
+                } finally {
+                  setActionLoading("");
+                }
+              }}
+              className="rounded-md border border-[#ff5600] px-2.5 py-1.5 text-[11px] font-semibold text-[#ff5600] hover:bg-orange-50 disabled:opacity-50"
+            >
+              {actionLoading === "review" ? "Sending..." : "Send for Review"}
+            </button>
+          )}
+          {canApprove && pendingReview?.id && post.approval_status === "pending" && onDecideReview && (
+            <>
+              <button
+                type="button"
+                disabled={actionLoading === "approve"}
+                onClick={async () => {
+                  setActionLoading("approve");
+                  try {
+                    await onDecideReview(pendingReview.id, "approve", "");
+                  } finally {
+                    setActionLoading("");
+                  }
+                }}
+                className="rounded-md bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {actionLoading === "approve" ? "..." : "Approve"}
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading === "changes"}
+                onClick={() => setChangesOpen((o) => !o)}
+                className="rounded-md border border-rose-300 px-2 py-1.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+              >
+                Changes
+              </button>
+            </>
+          )}
+          {canEdit && (post.status === "scheduled" || post.status === "draft") && (
             <button
               onClick={() => {
                 setEditing(!editing);
@@ -262,7 +342,7 @@ function QueueCard({ post, onCancel, onRetry, onRefresh, autoEditId }) {
               <Edit3 className="w-4 h-4" />
             </button>
           )}
-          {post.status === "failed" && (
+          {canEdit && post.status === "failed" && (
             <button
               onClick={handleRetry}
               title="Retry"
@@ -276,7 +356,7 @@ function QueueCard({ post, onCancel, onRetry, onRefresh, autoEditId }) {
               )}
             </button>
           )}
-          {["scheduled", "failed"].includes(post.status) && (
+          {canEdit && ["scheduled", "failed", "draft"].includes(post.status) && (
             <button
               onClick={handleCancel}
               title="Cancel"
@@ -308,6 +388,35 @@ function QueueCard({ post, onCancel, onRetry, onRefresh, autoEditId }) {
       </div>
 
       <ScheduledPreviewDialog post={post} open={previewOpen} onOpenChange={setPreviewOpen} errorMessage={post.status === 'failed' ? cleanError(post.last_error) : null} />
+
+      {changesOpen && pendingReview?.id && (
+        <div className="mt-2 flex items-center gap-2 border-t border-gray-100 pt-2">
+          <input
+            type="text"
+            value={reviewFeedback}
+            onChange={(e) => setReviewFeedback(e.target.value)}
+            placeholder="Describe changes needed..."
+            className="flex-1 rounded-lg border border-gray-300 px-3 py-1.5 text-xs focus:border-black focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={!reviewFeedback.trim() || actionLoading === "changes"}
+            onClick={async () => {
+              setActionLoading("changes");
+              try {
+                await onDecideReview(pendingReview.id, "request-changes", reviewFeedback.trim());
+                setReviewFeedback("");
+                setChangesOpen(false);
+              } finally {
+                setActionLoading("");
+              }
+            }}
+            className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+          >
+            {actionLoading === "changes" ? "Sending..." : "Send Feedback"}
+          </button>
+        </div>
+      )}
 
       {/* Expanded / Edit panel */}
       <AnimatePresence>
@@ -415,6 +524,11 @@ export default function ScheduledQueue() {
   const [searchParams] = useSearchParams();
   const autoEditId = searchParams.get("edit");
   const { connectedAccounts } = useAuth();
+  const { activeWorkspace, capabilities, refreshReviewCount } = useWorkspace();
+  const canEditWorkspace = capabilities?.can_edit !== false;
+  const canApproveWorkspace = Boolean(capabilities?.can_approve);
+  const requireReview = Boolean(activeWorkspace?.require_client_review);
+  const [pendingReviewsByBroadcast, setPendingReviewsByBroadcast] = useState({});
   const [posts, setPosts] = useState([]);
   const [stats, setStats] = useState({ pending: 0 });
   const [loading, setLoading] = useState(true);
@@ -441,21 +555,41 @@ export default function ScheduledQueue() {
     else setRefreshing(true);
     try {
       const res = await apiClient.get("/api/broadcasts/queue");
-      setPosts(res.data.broadcasts || []);
+      const list = res.data.broadcasts || [];
+      setPosts(list);
       setStats(res.data.stats || { pending: 0 });
+      if (requireReview || list.some((p) => p.approval_status === "pending")) {
+        try {
+          const revRes = await apiClient.get("/api/reviews", { params: { status: "pending" } });
+          const map = {};
+          for (const rev of revRes?.data?.reviews || []) {
+            if (rev?.broadcast_id) map[rev.broadcast_id] = rev;
+          }
+          setPendingReviewsByBroadcast(map);
+        } catch {}
+      } else {
+        setPendingReviewsByBroadcast({});
+      }
     } catch (err) {
       console.error("Failed to fetch queue:", err);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [requireReview]);
 
   useEffect(() => {
     fetchQueue();
+    const handleWorkspaceChanged = () => {
+      fetchQueue(false);
+    };
+    window.addEventListener("qp:workspace-changed", handleWorkspaceChanged);
     // Auto-refresh every 30 seconds to catch status changes
     const interval = setInterval(() => fetchQueue(true), 30000);
-    return () => clearInterval(interval);
+    return () => {
+      window.removeEventListener("qp:workspace-changed", handleWorkspaceChanged);
+      clearInterval(interval);
+    };
   }, [fetchQueue]);
 
   const handleCancel = async (id) => {
@@ -466,6 +600,20 @@ export default function ScheduledQueue() {
   const handleRetry = async (id) => {
     await apiClient.post(`/api/broadcasts/${id}/retry`);
     fetchQueue(true);
+  };
+
+  const handleRequestReview = async (id) => {
+    await apiClient.post(`/api/broadcasts/${id}/request-review`, {});
+    await refreshReviewCount?.();
+    await fetchQueue(true);
+  };
+
+  const handleDecideReview = async (reviewId, action, feedback = "") => {
+    await apiClient.post(`/api/reviews/${encodeURIComponent(reviewId)}/${action}`, {
+      ...(feedback ? { feedback } : {}),
+    });
+    await refreshReviewCount?.();
+    await fetchQueue(true);
   };
 
   // Filter
@@ -480,7 +628,9 @@ export default function ScheduledQueue() {
   const filtered =
     activeFilter === "all"
       ? posts
-      : posts.filter((p) => activeFilter === 'scheduled' ? PENDING_SCHEDULE_STATUSES.includes(p.status) : p.status === activeFilter);
+      : activeFilter === "needs_review"
+        ? posts.filter((p) => p.approval_status === "pending")
+        : posts.filter((p) => activeFilter === 'scheduled' ? PENDING_SCHEDULE_STATUSES.includes(p.status) : p.status === activeFilter);
 
   const grouped = groupByDate(sortSchedules(filtered, sortOrder));
 
@@ -567,22 +717,24 @@ export default function ScheduledQueue() {
                 className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`}
               />
             </button>
-            <button
-              onClick={() => setComposerOpen(true)}
-              className="btn-ink"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                fontSize: 14,
-                padding: "9px 18px",
-                borderRadius: "8px",
-              }}
-            >
-              <Plus size={16} />
-              <span className="hidden sm:inline">Schedule Post</span>
-              <span className="sm:hidden">Schedule</span>
-            </button>
+            {canEditWorkspace && (
+              <button
+                onClick={() => setComposerOpen(true)}
+                className="btn-ink"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 14,
+                  padding: "9px 18px",
+                  borderRadius: "8px",
+                }}
+              >
+                <Plus size={16} />
+                <span className="hidden sm:inline">Schedule Post</span>
+                <span className="sm:hidden">Schedule</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -598,6 +750,24 @@ export default function ScheduledQueue() {
         <div className="flex items-center gap-6 overflow-x-auto" aria-label="Filter schedules">
           {[
             { id: "all", label: "All", count: posts.length },
+            ...(requireReview || posts.some((p) => p.status === "draft")
+              ? [
+                  {
+                    id: "draft",
+                    label: "Drafts",
+                    count: posts.filter((p) => p.status === "draft").length,
+                  },
+                ]
+              : []),
+            ...(requireReview || posts.some((p) => p.approval_status === "pending")
+              ? [
+                  {
+                    id: "needs_review",
+                    label: "Needs Review",
+                    count: posts.filter((p) => p.approval_status === "pending").length,
+                  },
+                ]
+              : []),
             {
               id: "scheduled",
               label: "Pending",
@@ -766,6 +936,12 @@ export default function ScheduledQueue() {
                           key={post.id}
                           post={post}
                           autoEditId={autoEditId}
+                          canEdit={canEditWorkspace}
+                          canApprove={canApproveWorkspace}
+                          pendingReview={pendingReviewsByBroadcast[post.id] || null}
+                          requireReview={requireReview}
+                          onRequestReview={handleRequestReview}
+                          onDecideReview={handleDecideReview}
                           onCancel={handleCancel}
                           onRetry={handleRetry}
                           onRefresh={() => fetchQueue(true)}
