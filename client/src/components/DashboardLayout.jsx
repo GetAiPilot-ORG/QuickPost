@@ -4,6 +4,7 @@ import { CircleDollarSign, X } from "lucide-react";
 import Sidebar from "./Sidebar";
 import Header from "./Header";
 import { useAuth } from "../context/AuthContext";
+import { useWorkspace } from "../context/WorkspaceContext";
 import ProtectedRoute from "./ProtectedRoute";
 import ConnectChannelsModal from "./ConnectChannelsModal";
 
@@ -160,13 +161,33 @@ function DashboardShellSkeleton({ isDesktop }) {
 
 const DashboardLayout = () => {
   const { isAuthenticated, loading, profileLoading, refreshAccounts, user } = useAuth();
+  const {
+    activeWorkspace,
+    capabilities,
+    ownerEntitlements,
+    loading: wsLoading,
+  } = useWorkspace();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isDesktop, setIsDesktop] = useState(window.innerWidth >= 1024);
   const [hideUpgradeBanner, setHideUpgradeBanner] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const showDashboardChrome = true;
-  const showUpgradeBanner = showDashboardChrome && !hideUpgradeBanner && !profileLoading && isFreePlan(user);
+  const effectiveIsFree = ownerEntitlements
+    ? String(ownerEntitlements?.plan?.id || "free").toLowerCase() === "free"
+    : isFreePlan(user);
+  const isWorkspaceAdminOwner =
+    !activeWorkspace?.owner_user_id ||
+    activeWorkspace.owner_user_id === user?.userId ||
+    activeWorkspace.is_personal;
+  const showUpgradeBanner =
+    showDashboardChrome &&
+    !hideUpgradeBanner &&
+    !profileLoading &&
+    !wsLoading &&
+    !capabilities?.review_only_access &&
+    isWorkspaceAdminOwner &&
+    effectiveIsFree;
   const bannerHeight = showUpgradeBanner ? 52 : 0;
 
   useEffect(() => {

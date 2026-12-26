@@ -12,6 +12,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { useAuth } from "../context/AuthContext";
+import { useWorkspace } from "../context/WorkspaceContext";
 import { useDialog } from "../context/DialogContext";
 import apiClient from "../utils/apiClient";
 
@@ -31,6 +32,7 @@ const PLATFORM_ICONS = {
 
 function Header({ onMenuClick, sidebarOpen, isDesktop, topOffset = 0 }) {
   const { user, logout, connectedAccounts, refreshAccounts } = useAuth();
+  const { capabilities } = useWorkspace();
   const { confirm, alert } = useDialog();
   const navigate = useNavigate();
   const location = useLocation();
@@ -453,7 +455,8 @@ function Header({ onMenuClick, sidebarOpen, isDesktop, topOffset = 0 }) {
 
                                 <button
                                   onClick={() => handleDisconnect(row.provider, row.accountId)}
-                                  disabled={disconnectingPlatform === (row.accountId || row.provider)}
+                                  disabled={!capabilities.can_connect || disconnectingPlatform === (row.accountId || row.provider)}
+                                  title={!capabilities.can_connect ? "Your role cannot manage connections" : "Disconnect account"}
                                   style={{
                                     fontSize: 10,
                                     fontWeight: 700,
@@ -462,7 +465,8 @@ function Header({ onMenuClick, sidebarOpen, isDesktop, topOffset = 0 }) {
                                     border: "1.5px solid #ef4444",
                                     color: "#ef4444",
                                     background: "none",
-                                    cursor: "pointer",
+                                    cursor: capabilities.can_connect ? "pointer" : "not-allowed",
+                                    opacity: capabilities.can_connect ? 1 : 0.45,
                                     transition: "all 0.15s ease",
                                   }}
                                   onMouseEnter={(e) => {

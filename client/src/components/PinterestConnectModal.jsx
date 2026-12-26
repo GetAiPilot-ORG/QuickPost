@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ExternalLink, ShieldCheck } from 'lucide-react';
 import PlatformSetupModalLayout from './platforms/PlatformSetupModalLayout';
+import { buildOAuthUrl } from '../utils/apiClient';
 
 export default function PinterestConnectModal({ isOpen, onClose }) {
   const [isLoading, setIsLoading] = useState(false);
@@ -8,8 +9,7 @@ export default function PinterestConnectModal({ isOpen, onClose }) {
   const handleConnectOAuth = () => {
     setIsLoading(true);
     const token = localStorage.getItem('quickpost_token');
-    const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000';
-    window.location.href = `${apiUrl}/api/auth/pinterest?token=${token}`;
+    window.location.href = buildOAuthUrl('pinterest', token);
   };
 
   const footer = (

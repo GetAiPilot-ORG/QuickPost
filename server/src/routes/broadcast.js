@@ -43,6 +43,8 @@ import { getValidInstagramTokensForPosting } from "../services/instagramToken.js
 import { decryptToken } from "../services/instapilot.js";
 import { enqueueBroadcastJob, isBroadcastQueueEnabled } from "../services/broadcastQueue.js";
 import { requireFeature, reserveUsage } from "../middleware/entitlements.js";
+import { requireWorkspaceEditor } from "../middleware/workspaceAuth.js";
+import { requestBroadcastReview } from "../services/workspaces.js";
 import { supermailbox } from "../services/supermailbox.js";
 import { resolveInstagramPublishChannels } from "../utils/instagramChannels.js";
 import { resolvePublishPostType } from "../utils/postType.js";
@@ -56,10 +58,11 @@ const router = express.Router();
  */
 router.get("/instagram/publishing-limit", authenticateUser, async (req, res) => {
   try {
-    const userId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const requestedAccountId = req.query.accountId ? String(req.query.accountId) : null;
     const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
-    const tokens = await getTokensForUser(userId);
+    const tokens = await getTokensForUser(userId, workspaceId);
 
     const accounts = [];
     const seenBusinessIds = new Set();
@@ -155,6 +158,7 @@ router.get("/instagram/publishing-limit", authenticateUser, async (req, res) => 
 router.post(
   "/broadcast",
   authenticateUser,
+  requireWorkspaceEditor,
   requireFeature("publishing"),
   (req, res, next) => {
     upload.fields([
@@ -168,8 +172,20 @@ router.post(
     });
   },
   (req, res, next) => {
-    if (!req.files || (!req.files.media && !req.files.youtubeThumbnail && !req.files.instagramCover && !req.files.coverImage)) {
+    const isDraftOrReview =
+      req.body?.saveAsDraft === "true" || req.body?.submitForReview === "true";
+    const hasFiles = Boolean(
+      req.files &&
+        (req.files.media ||
+          req.files.youtubeThumbnail ||
+          req.files.instagramCover ||
+          req.files.coverImage),
+    );
+    if (!hasFiles && !isDraftOrReview) {
       return res.status(400).json({ success: false, error: "No media files uploaded" });
+    }
+    if (!hasFiles && isDraftOrReview && !String(req.body?.caption || "").trim()) {
+      return res.status(400).json({ success: false, error: "Write a caption or attach media before saving a draft." });
     }
     next();
   },
@@ -185,6 +201,10 @@ router.post(
       platformPresets,
       scheduledAt, 
       isScheduled: isScheduledField, 
+      saveAsDraft: saveAsDraftField,
+      submitForReview: submitForReviewField,
+      reviewerUserId,
+      reviewNote,
       userTimezone,
       selectedAspectRatio = '1:1',
       selectedPostSizePreset,
@@ -192,7 +212,11 @@ router.post(
       autoDMConfig: autoDMConfigField,
     } = req.body;
     
-    const userId = req.user.userId;
+    const actorUserId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
+    const saveAsDraft = saveAsDraftField === "true" || saveAsDraftField === true;
+    const submitForReview = submitForReviewField === "true" || submitForReviewField === true;
 
       let channels =
         typeof selectedChannels === "string"
@@ -209,7 +233,7 @@ router.post(
         channels.push('socialpilot');
       }
       channels = [...new Set(channels.filter((channel) => typeof channel === 'string'))];
-      if (!channels.length) {
+      if (!channels.length && !saveAsDraft && !submitForReview) {
         return res.status(400).json({ success: false, error: "Please select at least one platform." });
       }
       const parsedPresets =
@@ -235,6 +259,14 @@ router.post(
       platData.postType = selectedPostType;
         
       const isScheduled = isScheduledField === "true" || (isScheduledField === undefined && Boolean(scheduledAt && String(scheduledAt).trim()));
+      const requireClientReview = Boolean(req.workspace?.workspace?.require_client_review);
+      if (requireClientReview && !saveAsDraft && !submitForReview) {
+        return res.status(403).json({
+          success: false,
+          code: "CLIENT_REVIEW_REQUIRED",
+          error: "This workspace requires client approval before publishing or scheduling. Save as draft or submit for review first.",
+        });
+      }
       const autoDMConfig =
         typeof autoDMConfigField === "string"
           ? JSON.parse(autoDMConfigField)
@@ -291,12 +323,13 @@ router.post(
         };
       }
 
-      if (isScheduled) {
+      if (isScheduled && !saveAsDraft && !submitForReview) {
         try {
           await assertScheduledQueueCapacity(
             userId,
             channels,
             req.entitlements?.limits?.scheduled_queue,
+            workspaceId,
           );
         } catch (queueError) {
           cleanupFiles(filePaths, thumbnailFile, instagramCoverFile);
@@ -330,7 +363,7 @@ router.post(
       const hasYoutube = (channels || []).some(
         (c) => c === "youtube" || String(c).startsWith("youtube:"),
       );
-      if (hasYoutube && !isVideo) {
+      if (hasYoutube && !isVideo && !saveAsDraft && !submitForReview) {
         cleanupFiles(filePaths, thumbnailFile, instagramCoverFile);
         return res.status(400).json({
           success: false,
@@ -338,8 +371,56 @@ router.post(
         });
       }
 
+      if ((saveAsDraft || submitForReview) && uploadedFiles.length === 0) {
+        const targetStatus = isScheduled && scheduledAt ? 'scheduled' : 'draft';
+        const savedDraft = await saveBroadcast(
+          userId,
+          caption,
+          [],
+          { mediaUrls: [], thumbnailUrl: null },
+          'text',
+          {
+            ...platData,
+            workspaceId,
+            createdByUserId: actorUserId || userId,
+            approvalStatus: submitForReview ? 'pending' : 'none',
+            postType: selectedPostType,
+            autoDMConfig: canUseAutoDM && autoDMConfig?.enabled ? autoDMConfig : null,
+            selectedChannels: channels,
+            userTimezone: userTimezone || 'UTC',
+            selectedAspectRatio,
+            selectedPostSizePreset,
+          },
+          targetStatus,
+          isScheduled && scheduledAt ? scheduledAt : null,
+          {
+            workspaceId,
+            createdByUserId: actorUserId || userId,
+            approvalStatus: submitForReview ? 'pending' : 'none',
+          }
+        );
+
+        if (submitForReview && savedDraft?.id && workspaceId) {
+          await requestBroadcastReview(
+            { ...req.user, userId: actorUserId || userId },
+            workspaceId,
+            savedDraft.id,
+            { reviewerUserId: reviewerUserId || null, note: reviewNote || '' }
+          );
+        }
+
+        return res.status(201).json({
+          success: true,
+          draft: true,
+          submittedForReview: submitForReview,
+          broadcast: savedDraft,
+        });
+      }
+
     // ── Detect Job ID early for variants ─────────────────────────────────
     const jobId = createJob(userId, {
+      actorUserId,
+      workspaceId,
       caption,
       channels,
       mediaType,
@@ -366,6 +447,12 @@ router.post(
     processBroadcastJob({
       jobId,
       userId,
+      actorUserId,
+      workspaceId,
+      saveAsDraft,
+      submitForReview,
+      reviewerUserId,
+      reviewNote,
       user: req.user,
       caption,
       channels,
@@ -412,7 +499,7 @@ router.post(
  * Updates job progress as it advances through each phase.
  */
 async function processBroadcastJob({
-  jobId, userId, user, caption, channels, platData,
+  jobId, userId, actorUserId, workspaceId, saveAsDraft, submitForReview, reviewerUserId, reviewNote, user, caption, channels, platData,
   uploadedFiles, filePaths, filenames,
   thumbnailFile, instagramCoverFile, isVideo, mediaType, postType, primaryVideoPath,
   platformVariants, generatedVariantPaths,
@@ -621,7 +708,77 @@ async function processBroadcastJob({
     return;
   }
 
-  // ── Phase 2: Decision - Schedule or Broadcast ───────────────────────────
+  // ── Phase 2: Decision - Draft / Review / Schedule / Broadcast ──────────
+  if (saveAsDraft || submitForReview) {
+    updateJob(jobId, {
+      progress: 80,
+      step: submitForReview ? "Submitting post for client review…" : "Saving draft…",
+    });
+    try {
+      const targetStatus = isScheduled && scheduledAt ? 'scheduled' : 'draft';
+      const savedDraft = await saveBroadcast(
+        userId,
+        caption,
+        filenames,
+        { mediaUrls, thumbnailUrl: finalThumbnailUrl },
+        mediaType,
+        {
+          ...platData,
+          workspaceId,
+          createdByUserId: actorUserId || userId,
+          approvalStatus: submitForReview ? 'pending' : 'none',
+          sourceJobId: jobId,
+          source_job_id: jobId,
+          postType,
+          autoDMConfig: canUseAutoDM && autoDMConfig?.enabled ? autoDMConfig : null,
+          selectedChannels: channels,
+          filePaths,
+          userTimezone: userTimezone || 'UTC',
+          selectedAspectRatio,
+          selectedPostSizePreset,
+        },
+        targetStatus,
+        isScheduled && scheduledAt ? scheduledAt : null,
+        {
+          workspaceId,
+          createdByUserId: actorUserId || userId,
+          approvalStatus: submitForReview ? 'pending' : 'none',
+        }
+      );
+
+      if (submitForReview && savedDraft?.id && workspaceId) {
+        await requestBroadcastReview(
+          { ...user, userId: actorUserId || userId },
+          workspaceId,
+          savedDraft.id,
+          { reviewerUserId: reviewerUserId || null, note: reviewNote || '' }
+        );
+      }
+
+      updateJob(jobId, {
+        status: "completed",
+        progress: 100,
+        step: submitForReview
+          ? "Post submitted for client review!"
+          : "Draft saved!",
+        meta: {
+          ...(getJob(jobId)?.meta || {}),
+          broadcastId: savedDraft?.id || null,
+          draft: true,
+          submittedForReview: submitForReview,
+        },
+      });
+      if (isCloudinaryConfigured() && needsCloudinary) {
+        cleanupFiles(filePaths, thumbnailFile, instagramCoverFile);
+      }
+      return;
+    } catch (draftErr) {
+      failJob(jobId, `Failed saving draft: ${draftErr.message}`);
+      cleanupFiles(filePaths, thumbnailFile, instagramCoverFile);
+      return;
+    }
+  }
+
   if (isScheduled) {
     updateJob(jobId, { progress: 80, step: "Saving schedule to database…" });
     try {
@@ -633,6 +790,8 @@ async function processBroadcastJob({
         mediaType, 
         { 
           ...platData, 
+          workspaceId,
+          createdByUserId: actorUserId || userId,
           sourceJobId: jobId,
           source_job_id: jobId,
           postType,
@@ -644,7 +803,8 @@ async function processBroadcastJob({
           selectedPostSizePreset
         }, // Store filePaths for scheduler
         'scheduled', 
-        scheduledAt
+        scheduledAt,
+        { workspaceId, createdByUserId: actorUserId || userId }
       );
 
       updateJob(jobId, {
@@ -676,6 +836,8 @@ async function processBroadcastJob({
         mediaType,
         {
           ...platData,
+          workspaceId,
+          createdByUserId: actorUserId || userId,
           sourceJobId: jobId,
           source_job_id: jobId,
           postType,
@@ -687,7 +849,8 @@ async function processBroadcastJob({
           selectedPostSizePreset
         },
         'queued',
-        new Date().toISOString()
+        new Date().toISOString(),
+        { workspaceId, createdByUserId: actorUserId || userId }
       );
 
       if (!savedBroadcast?.id) {
@@ -730,7 +893,7 @@ async function processBroadcastJob({
 
   let tokens;
   try {
-    tokens = await getTokensForUser(userId);
+    tokens = await getTokensForUser(userId, workspaceId);
   } catch (tokenErr) {
     failJob(jobId, `Failed to fetch tokens: ${tokenErr.message}`);
     cleanupFiles(filePaths, thumbnailFile, instagramCoverFile, generatedVariantPaths);
@@ -791,7 +954,7 @@ async function processBroadcastJob({
     platformPromises.push(
       (async () => {
         try {
-          const validTokenInfo = await pinterestOAuth.getValidAccessToken(userId, targetAccountId);
+          const validTokenInfo = await pinterestOAuth.getValidAccessToken(userId, targetAccountId, workspaceId);
           const chosenBoard = (platData?.pinterest?.boardId && platData?.pinterest?.boardId !== 'default' ? platData.pinterest.boardId : null) || validTokenInfo.boardId || account.boardId;
           const activeAccount = {
             ...account,
@@ -1054,7 +1217,7 @@ async function processBroadcastJob({
     platformPromises.push(
       (async () => {
         try {
-          const validAccessToken = await googleOAuth.getValidAccessToken(userId, account.id);
+          const validAccessToken = await googleOAuth.getValidAccessToken(userId, account.id, workspaceId);
           const ytTokens = { ...account, accessToken: validAccessToken };
           const youtubeTitle = platData?.youtube?.title?.trim() || caption;
           const resolvedCaption = resolveMentions(youtubeTitle, 'youtube', ytTokens);
@@ -1135,7 +1298,7 @@ async function processBroadcastJob({
       (async () => {
         let gbpTokens = account;
         try {
-          const freshAccessToken = await googleBusinessOAuth.getValidAccessToken(userId, account.id);
+          const freshAccessToken = await googleBusinessOAuth.getValidAccessToken(userId, account.id, workspaceId);
           gbpTokens = { ...account, accessToken: freshAccessToken };
         } catch (tokenErr) {
           console.warn(`Warning: could not refresh Google Business token: ${tokenErr.message}. Using stored token.`);
@@ -1242,14 +1405,16 @@ async function processBroadcastJob({
       : 'sent';
     const savedBroadcast = await saveBroadcast(userId, caption, filenames, results, mediaType, {
       ...platData,
+      workspaceId,
+      createdByUserId: actorUserId || userId,
       sourceJobId: jobId,
       source_job_id: jobId,
       postType,
       selectedChannels: channels,
       autoDMConfig: canUseAutoDM && autoDMConfig?.enabled ? autoDMConfig : null,
       selected_aspect_ratio: selectedAspectRatio,
-      selected_post_size_preset: selectedPostSizePreset
-    }, immediateBroadcastStatus);
+      selected_post_size_preset: selectedPostSizePreset,
+    }, immediateBroadcastStatus, null, { workspaceId, createdByUserId: actorUserId || userId });
     if (shouldPublishSocialpilot && results.instagram?.success && results.instagram?.mediaId) {
       void attachInstagramMetadataToSocialpilotPost(userId, jobId, {
         instagramMediaId: results.instagram.mediaId,

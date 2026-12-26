@@ -239,27 +239,35 @@ class PinterestOAuth {
   /**
    * Get valid access token with Account Lookup and Shared Distributed Lock across instances & workers.
    */
-  async getValidAccessToken(userId, accountId = null) {
+  async getValidAccessToken(userId, accountId = null, workspaceId = null) {
     const lookupAccount = async () => {
-      let query = supabase
-        .from('social_tokens')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('provider', 'pinterest');
-
-      if (accountId) {
-        const cleanId = String(accountId).trim();
-        query = query.or(`id.eq.${cleanId},account_id.eq.${cleanId},username.eq.${cleanId}`);
-      }
-
-      const { data, error } = await query;
-      if (error || !data || data.length === 0) {
-        const { data: fallbackData } = await supabase
+      const buildQuery = (useWorkspace) => {
+        let query = supabase
           .from('social_tokens')
           .select('*')
-          .eq('user_id', userId)
-          .eq('provider', 'pinterest')
-          .maybeSingle();
+          .eq('provider', 'pinterest');
+        query = useWorkspace && workspaceId
+          ? query.eq('workspace_id', workspaceId)
+          : query.eq('user_id', userId);
+
+        if (accountId) {
+          const cleanId = String(accountId).trim();
+          query = query.or(`id.eq.${cleanId},account_id.eq.${cleanId},username.eq.${cleanId}`);
+        }
+        return query;
+      };
+
+      let { data, error } = await buildQuery(Boolean(workspaceId));
+      if ((error || !data || data.length === 0) && workspaceId) {
+        ({ data, error } = await buildQuery(false));
+      }
+      if (error || !data || data.length === 0) {
+        let fbQuery = supabase
+          .from('social_tokens')
+          .select('*')
+          .eq('provider', 'pinterest');
+        fbQuery = workspaceId ? fbQuery.eq('workspace_id', workspaceId) : fbQuery.eq('user_id', userId);
+        const { data: fallbackData } = await fbQuery.limit(1).maybeSingle();
 
         if (fallbackData) return fallbackData;
         throw new Error('Pinterest account not connected');

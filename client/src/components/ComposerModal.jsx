@@ -37,6 +37,7 @@ import { Reorder } from "framer-motion";
 import apiClient from "../utils/apiClient";
 import { supabase } from "../lib/supabase";
 import { useAuth } from "../context/AuthContext";
+import { useWorkspace } from "../context/WorkspaceContext";
 import { useUploadJobs } from "../context/UploadJobContext";
 import { useDialog } from "../context/DialogContext";
 import ChannelSelector from "./ChannelSelector";
@@ -1135,8 +1136,11 @@ function ComposerModal({
   initialScheduledAt = "",
 }) {
   const { user, connectedAccounts } = useAuth();
+  const { activeWorkspace, capabilities, refreshReviewCount } = useWorkspace();
   const { addJob } = useUploadJobs();
   const { alert, confirm } = useDialog();
+  const requiresClientReview = Boolean(activeWorkspace?.require_client_review);
+  const canEditWorkspace = capabilities?.can_edit !== false;
   const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   /* ── State ── */
@@ -1846,6 +1850,18 @@ function ComposerModal({
       setError("YouTube requires a title. Please enter a title in Platform Customization or add a caption.");
       return false;
     }
+    if (hasPlatform("youtube")) {
+      const resolvedYtTitle = platformData.youtube?.title?.trim() || caption || "";
+      const resolvedYtDescription = platformData.youtube?.description?.trim() || caption || "";
+      if (/[<>]/.test(resolvedYtTitle)) {
+        setError("YouTube titles cannot contain < or > characters. Please remove them before publishing.");
+        return false;
+      }
+      if (/[<>]/.test(resolvedYtDescription)) {
+        setError("YouTube descriptions cannot contain < or > characters. Please remove them in Platform Customization or the caption.");
+        return false;
+      }
+    }
     const ytAccount = connectedAccounts?.youtube || connectedAccounts?.youtubeAccounts?.[0];
     if (hasPlatform("youtube") && ytAccount && ytAccount.hasChannel === false) {
       setError("No YouTube channel found for this Google account. Please create a channel at youtube.com/create_channel before publishing.");
@@ -1892,8 +1908,22 @@ function ComposerModal({
     instagramCover,
   ]);
 
-  const handleSubmit = async () => {
-    if (!validateForm()) return;
+  const handleSubmit = async (submitOptions = {}) => {
+    const isDraftSave = Boolean(submitOptions?.saveAsDraft);
+    const isReviewSubmit = Boolean(submitOptions?.submitForReview);
+    if (!canEditWorkspace) {
+      setError("Your workspace role does not allow creating or publishing posts.");
+      return;
+    }
+    if (!isDraftSave && !isReviewSubmit && !validateForm()) return;
+    if ((isDraftSave || isReviewSubmit) && !caption.trim() && mediaFiles.length === 0) {
+      setError("Write a caption or attach media before saving.");
+      return;
+    }
+    if (requiresClientReview && !isDraftSave && !isReviewSubmit) {
+      setError("Client review is enabled in this workspace. Save as draft or send for review.");
+      return;
+    }
     setLoading(true);
     setError(null);
 
@@ -1967,6 +1997,8 @@ function ComposerModal({
       ));
       formData.append("userTimezone", userTimezone);
       formData.append("isScheduled", isScheduled ? "true" : "false");
+      if (isDraftSave) formData.append("saveAsDraft", "true");
+      if (isReviewSubmit) formData.append("submitForReview", "true");
       if (isOnlyInstagram && publishPostType !== "story" && autoDMConfig.enabled) {
         const payloadConfig = {
           ...autoDMConfig,
@@ -2006,7 +2038,26 @@ function ComposerModal({
         },
       });
 
-      // 3. Add to background manager
+      // 3. Handle text-only draft/review vs background upload job
+      if (res.data?.draft || (!res.data?.jobId && (isDraftSave || isReviewSubmit))) {
+        if (isReviewSubmit) {
+          await refreshReviewCount?.();
+          await alert("Sent for Review", "Your post was submitted to the workspace Review Inbox.", { intent: "primary" });
+        } else {
+          await alert("Draft Saved", "Your draft was saved to Scheduled Queue.", { intent: "primary" });
+        }
+        onPostCreated && onPostCreated();
+        onClose();
+        setCaption("");
+        setMediaFiles([]);
+        setSelectedChannels([]);
+        setPostToSocialpilot(false);
+        setPlatformData((prev) => ({ ...prev, instagram: { type: "post" } }));
+        setInstagramCover(null);
+        setError(null);
+        return;
+      }
+
       const firstMedia = mediaFiles[0];
       const isGif = firstMedia?.file?.type === "image/gif";
       const detectedMediaType = (firstMedia?.file?.type?.startsWith("video/") || isGif)
@@ -2026,6 +2077,9 @@ function ComposerModal({
         },
         (completedJob) => {
           if (completedJob?.status === "completed") {
+            if (isReviewSubmit) {
+              void refreshReviewCount?.();
+            }
             onPostCreated && onPostCreated();
           }
         }
@@ -3704,7 +3758,58 @@ function ComposerModal({
               )}
 
 
-              {/* PUBLISH BUTTON */}
+              {/* DRAFT & CLIENT REVIEW ACTIONS (only shown when workspace uses client review) */}
+              {canEditWorkspace && requiresClientReview && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleSubmit({ saveAsDraft: true })}
+                  style={{
+                    height: isMobile ? 42 : 48,
+                    padding: isMobile ? "0 12px" : "0 16px",
+                    borderRadius: "14px",
+                    border: "1px solid #d3cec6",
+                    background: "#ffffff",
+                    color: "#111111",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    cursor: loading ? "not-allowed" : "pointer",
+                  }}
+                >
+                  Save Draft
+                </button>
+              )}
+
+              {canEditWorkspace && requiresClientReview ? (
+                <motion.button
+                  whileHover={!publishDisabled ? { scale: 1.02, y: -2 } : {}}
+                  whileTap={!publishDisabled ? { scale: 0.97 } : {}}
+                  type="button"
+                  onClick={() => handleSubmit({ submitForReview: true })}
+                  disabled={loading || (!caption.trim() && mediaFiles.length === 0)}
+                  style={{
+                    background: "linear-gradient(135deg, #ff5600 0%, #ff7a33 100%)",
+                    height: isMobile ? 42 : 48,
+                    minWidth: isMobile ? 140 : 185,
+                    borderRadius: "16px",
+                    padding: isMobile ? "0 16px" : "0 24px",
+                    display: "flex",
+                    justifyContent: "center",
+                    alignItems: "center",
+                    gap: 8,
+                    color: "white",
+                    border: "none",
+                    cursor: loading ? "not-allowed" : "pointer",
+                    fontFamily: "inherit",
+                    fontWeight: 700,
+                    fontSize: 14,
+                  }}
+                >
+                  {loading ? <Loader2 size={18} className="animate-spin" /> : null}
+                  <span>{loading ? "Submitting…" : "Send for Review"}</span>
+                </motion.button>
+              ) : (
+              /* PUBLISH BUTTON */
               <motion.button
                 whileHover={
                   !publishDisabled
@@ -3719,8 +3824,8 @@ function ComposerModal({
                 }
                 whileTap={!publishDisabled ? { scale: 0.97 } : {}}
                 type="button"
-                onClick={handleSubmit}
-                disabled={publishDisabled || loading}
+                onClick={() => handleSubmit()}
+                disabled={publishDisabled || loading || !canEditWorkspace}
                 className={`btn-fly ${publishDisabled || loading ? "" : "hovering"}`}
                 style={{
                   background:
@@ -3804,6 +3909,7 @@ function ComposerModal({
                   </>
                 )}
               </motion.button>
+              )}
             </div>
           </div>
         </motion.div>

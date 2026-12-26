@@ -101,8 +101,9 @@ export default function ConnectInstagramPage() {
       return;
     }
     setShowFacebookModal(false);
+    const wsId = localStorage.getItem('qp_active_workspace_id');
     const apiUrl = import.meta.env.VITE_API_URL || '';
-    window.location.href = `${apiUrl}/api/auth/facebook?token=${token}`;
+    window.location.href = `${apiUrl}/api/auth/facebook?token=${token}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ''}`;
   };
 
   const handleDisconnect = async () => {
@@ -141,8 +142,9 @@ export default function ConnectInstagramPage() {
       toast.error(`Your plan allows ${limit} connected social account${limit === 1 ? "" : "s"}. Disconnect one account or upgrade to connect more.`);
       return;
     }
+    const wsId = localStorage.getItem('qp_active_workspace_id');
     const apiUrl = import.meta.env.VITE_API_URL || "";
-    window.location.href = `${apiUrl}/api/auth/${endpoint}?token=${token}`;
+    window.location.href = `${apiUrl}/api/auth/${endpoint}?token=${token}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ''}`;
   };
 
   const socialPlatforms = [

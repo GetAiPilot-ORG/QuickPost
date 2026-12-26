@@ -30,11 +30,34 @@ export function decodeInboxCursor(value) {
 }
 
 function externalConversationId(item) {
-  return String(item.externalConversationId || item.commentId || item.topLevelCommentId || item.id || '').replace(/^(ig|fb|yt|bsky|masto):/, '');
+  return String(item.externalConversationId || item.commentId || item.topLevelCommentId || item.id || '').replace(/^(ig|fb|yt|bsky|bluesky|masto|threads):/, '');
 }
 
 function threadType(item) {
-  return ['instagram', 'facebook'].includes(item.platform) ? 'direct_message' : 'post_comment';
+  if (item.threadType) return item.threadType;
+  if (item.platform === 'instagram') return 'direct_message';
+  if (item.platform === 'facebook' && !item.postId) return 'direct_message';
+  return 'post_comment';
+}
+
+function sanitizePreviewText(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed?.elements) && parsed.elements.length > 0) {
+        const el = parsed.elements[0] || {};
+        const preview = [el.title, el.subtitle].map((v) => String(v || '').trim()).filter(Boolean).join(' — ');
+        if (preview) return preview;
+        return el.image_url ? '📸 Card' : 'Interactive card';
+      }
+      if (typeof parsed?.text === 'string' && parsed.text.trim()) {
+        return parsed.text.trim();
+      }
+    } catch {}
+  }
+  return trimmed;
 }
 
 function conversationPayload(userId, item) {
@@ -55,7 +78,7 @@ function conversationPayload(userId, item) {
     contact_name: item.authorName || null,
     contact_handle: item.authorHandle || null,
     contact_avatar_url: item.authorAvatar || null,
-    last_message_text: item.text || '',
+    last_message_text: sanitizePreviewText(item.text),
     last_message_at: createdAt,
     last_inbound_at: item.replied ? null : createdAt,
     last_outbound_at: item.replied ? createdAt : null,
@@ -66,7 +89,7 @@ function conversationPayload(userId, item) {
       source: item.ingestionSource || 'legacy_aggregator',
       reply_target_id: item.commentId || null,
       recipient_id: item.replyRecipientId || null,
-      thread_complete: Boolean(item.threadLoaded || !['instagram', 'facebook'].includes(item.platform)),
+      thread_complete: Boolean(item.threadLoaded || threadType(item) !== 'direct_message'),
     },
   };
 }
@@ -105,7 +128,7 @@ export async function persistInboxItems(userId, items) {
     const isGeneric = !payload.contact_name || payload.contact_name.toLowerCase().startsWith('instagram user') || payload.contact_name.toLowerCase().startsWith('facebook user');
     const { data: existing } = await supabase
       .from('inbox_conversations')
-      .select('contact_name, contact_handle, contact_avatar_url, unread_count, last_message_at, last_message_text, is_replied')
+      .select('contact_name, contact_handle, contact_avatar_url, unread_count, last_message_at, last_message_text, is_replied, last_read_at')
       .eq('user_id', userId)
       .eq('platform', item.platform)
       .eq('account_id', String(item.accountId))
@@ -113,14 +136,20 @@ export async function persistInboxItems(userId, items) {
       .maybeSingle();
 
     if (existing) {
-      // Guard: do not overwrite a newer message in DB with an older message from an external poll
-      if (existing.last_message_at && payload.last_message_at && new Date(existing.last_message_at) > new Date(payload.last_message_at)) {
+      const existingTime = existing.last_message_at ? Date.parse(existing.last_message_at) : 0;
+      const incomingTime = payload.last_message_at ? Date.parse(payload.last_message_at) : 0;
+      const readTime = existing.last_read_at ? Date.parse(existing.last_read_at) : 0;
+
+      // Guard: do not overwrite a newer message or re-increment unread count on unchanged polls
+      if (existingTime > incomingTime) {
         payload.last_message_at = existing.last_message_at;
         payload.last_message_text = existing.last_message_text;
         payload.unread_count = existing.unread_count;
         payload.is_replied = existing.is_replied;
+      } else if (incomingTime <= existingTime) {
+        payload.unread_count = item.replied ? 0 : (existing.unread_count || 0);
       } else {
-        if (item.replied) {
+        if (item.replied || readTime >= incomingTime) {
           payload.unread_count = 0;
         } else if (item.unread) {
           payload.unread_count = (existing.unread_count || 0) + 1;
@@ -223,7 +252,7 @@ function toInboxItem(row) {
     authorName: row.contact_name || 'Social user',
     authorAvatar: row.contact_avatar_url,
     authorHandle: row.contact_handle || '',
-    text: row.last_message_text || '',
+    text: sanitizePreviewText(row.last_message_text),
     createdAt: row.last_message_at,
     replied: row.is_replied,
     starred: row.is_starred,
@@ -357,6 +386,49 @@ export async function listInboxMessages(userId, conversationId, params = {}) {
   };
 }
 
+export async function reconcileInboxItemsWithDb(userId, items = []) {
+  if (!userId || !Array.isArray(items) || items.length === 0) return items;
+  const { data: rows, error } = await supabase
+    .from('inbox_conversations')
+    .select('id, platform, account_id, external_conversation_id, unread_count, last_read_at, last_message_at')
+    .eq('user_id', userId);
+  if (error || !Array.isArray(rows) || rows.length === 0) return items;
+
+  const byKey = new Map();
+  for (const row of rows) {
+    byKey.set(`${row.platform}:${row.account_id}:${row.external_conversation_id}`, row);
+    if (!byKey.has(`${row.platform}:${row.external_conversation_id}`)) {
+      byKey.set(`${row.platform}:${row.external_conversation_id}`, row);
+    }
+  }
+
+  return items.map((item) => {
+    const extId = externalConversationId(item);
+    const dbRow =
+      byKey.get(`${item.platform}:${item.accountId}:${extId}`) ||
+      byKey.get(`${item.platform}:${extId}`);
+    if (!dbRow) return item;
+
+    const itemTime = item.createdAt ? Date.parse(item.createdAt) : 0;
+    const dbMsgTime = dbRow.last_message_at ? Date.parse(dbRow.last_message_at) : 0;
+    const dbReadTime = dbRow.last_read_at ? Date.parse(dbRow.last_read_at) : 0;
+
+    let unreadCount = item.unreadCount !== undefined ? item.unreadCount : (item.unread ? 1 : 0);
+    if ((dbRow.unread_count || 0) === 0 && (dbReadTime >= itemTime || dbMsgTime >= itemTime)) {
+      unreadCount = 0;
+    } else if (dbMsgTime >= itemTime) {
+      unreadCount = dbRow.unread_count || 0;
+    }
+
+    return {
+      ...item,
+      databaseId: item.databaseId || dbRow.id,
+      unreadCount,
+      unread: unreadCount > 0,
+    };
+  });
+}
+
 export async function markInboxConversationRead(userId, conversationId) {
   const { data, error } = await supabase
     .from('inbox_conversations')
@@ -370,7 +442,7 @@ export async function markInboxConversationRead(userId, conversationId) {
 }
 
 export async function recordInboxOutboundMessage(userId, details) {
-  const externalId = String(details.externalConversationId || details.conversationId || '').replace(/^(ig|fb|yt|bsky|masto):/, '');
+  const externalId = String(details.externalConversationId || details.conversationId || '').replace(/^(ig|fb|yt|bsky|bluesky|masto|threads):/, '');
   const { data: conversation, error } = await supabase
     .from('inbox_conversations')
     .select('id')
@@ -399,7 +471,7 @@ export async function recordInboxOutboundMessage(userId, details) {
   const { error: conversationError } = await supabase
     .from('inbox_conversations')
     .update({
-      last_message_text: details.text,
+      last_message_text: sanitizePreviewText(details.text),
       last_message_at: sentAt,
       last_outbound_at: sentAt,
       is_replied: true,

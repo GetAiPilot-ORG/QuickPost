@@ -34,6 +34,11 @@ function AuthCallback() {
         if (error) throw error;
 
         if (session) {
+          const pendingInvite = sessionStorage.getItem('qp_pending_invite_url');
+          if (pendingInvite && /^\/invite(?:\?|$)/.test(pendingInvite)) {
+            if (!cancelled) navigate(pendingInvite, { replace: true });
+            return;
+          }
           const requestedDestination = sessionStorage.getItem('qp_sso_return_to');
           sessionStorage.removeItem('qp_sso_return_to');
           const safeDestination = requestedDestination && /^\/dashboard(?:\/|$)/.test(requestedDestination)

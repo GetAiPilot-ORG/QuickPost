@@ -18,10 +18,17 @@ import {
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import { useAuth } from "../context/AuthContext";
+import { useWorkspace } from "../context/WorkspaceContext";
 import apiClient, { clearTokenCache } from "../utils/apiClient";
 import { supabase } from "../lib/supabase";
 import ComposerModal from "./ComposerModal";
 import InfoHelp from "./InfoHelp";
+
+const platformNames = {
+  youtube: "YouTube", instagram: "Instagram", facebook: "Facebook", linkedin: "LinkedIn",
+  x: "X", threads: "Threads", pinterest: "Pinterest", bluesky: "Bluesky",
+  mastodon: "Mastodon", reddit: "Reddit", googlebusiness: "Google Business Profile",
+};
 
 const ranges = [7, 30, 90];
 
@@ -103,7 +110,7 @@ function getNextAction(data) {
   if (data.accounts?.totalConnected === 0) {
     return {
       title: "Connect a publishing channel",
-      detail: "Link Instagram or another platform before your next broadcast.",
+      detail: "Connect a channel before your next broadcast.",
       action: "Connect channels",
       href: "/connect",
       icon: Layers01Icon,
@@ -178,6 +185,7 @@ function SkeletonDashboard() {
 
 export default function DashboardOverview() {
   const { user } = useAuth();
+  const { capabilities } = useWorkspace();
   const navigate = useNavigate();
   const shellRef = useRef(null);
   const [range, setRange] = useState(30);
@@ -188,7 +196,9 @@ export default function DashboardOverview() {
   const [error, setError] = useState("");
   const [hoveredSegment, setHoveredSegment] = useState(null);
 
+  const requestId = useRef(0);
   const fetchOverview = async (isManualRetry = false) => {
+    const id = ++requestId.current;
     setLoading(true);
     setError("");
     try {
@@ -201,10 +211,12 @@ export default function DashboardOverview() {
         }
       }
       const response = await apiClient.get("/api/dashboard/overview", {
-        params: { range, instagramAccountId },
+        params: { range },
       });
+      if (id !== requestId.current) return;
       setData({ ...emptyOverview, ...(response.data || {}) });
     } catch (err) {
+      if (id !== requestId.current) return;
       const respError = err.response?.data?.error || err.response?.data?.message;
       const status = err.response?.status;
       if (status === 401 || respError === "Invalid token" || respError === "TOKEN_EXPIRED") {
@@ -213,23 +225,28 @@ export default function DashboardOverview() {
         setError(respError || err.message || "Failed to load dashboard");
       }
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchOverview();
-  }, [range, instagramAccountId]);
+  }, [range]);
 
   useEffect(() => {
     const handleBroadcastCompleted = () => {
       fetchOverview();
     };
+    const handleWorkspaceChanged = () => {
+      fetchOverview(true);
+    };
     window.addEventListener("quickpost_broadcast_completed", handleBroadcastCompleted);
+    window.addEventListener("qp:workspace-changed", handleWorkspaceChanged);
     return () => {
       window.removeEventListener("quickpost_broadcast_completed", handleBroadcastCompleted);
+      window.removeEventListener("qp:workspace-changed", handleWorkspaceChanged);
     };
-  }, [range, instagramAccountId]);
+  }, [range]);
 
   useEffect(() => {
     if (loading || !shellRef.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -316,7 +333,7 @@ export default function DashboardOverview() {
         <div>
           <p className="dash-kicker">Workspace overview</p>
           <h1>Good to see you, {firstName}</h1>
-          <span>Publishing, growth, queue health, and account risk in one place.</span>
+          <span>Publishing and account health across all your channels.</span>
           <div className="dash-snapshot" aria-label="Workspace snapshot">
             <span><strong>{formatNumber(ops.totalPosts)}</strong> posts in {range} days</span>
             <span><strong>{formatNumber(ops.queueCount)}</strong> queued</span>
@@ -336,14 +353,18 @@ export default function DashboardOverview() {
               </button>
             ))}
           </div>
-          <button type="button" className="dash-btn secondary" onClick={() => navigate("/connect")}>
-            <HugeiconsIcon icon={Layers01Icon} size={16} strokeWidth={1.8} />
-            Channels
-          </button>
-          <button type="button" className="dash-btn primary" onClick={() => setComposerOpen(true)}>
-            <HugeiconsIcon icon={Add01Icon} size={16} strokeWidth={1.8} />
-            New Post
-          </button>
+          {capabilities?.can_connect && (
+            <button type="button" className="dash-btn secondary" onClick={() => navigate("/connect")}>
+              <HugeiconsIcon icon={Layers01Icon} size={16} strokeWidth={1.8} />
+              Channels
+            </button>
+          )}
+          {capabilities?.can_edit && (
+            <button type="button" className="dash-btn primary" onClick={() => setComposerOpen(true)}>
+              <HugeiconsIcon icon={Add01Icon} size={16} strokeWidth={1.8} />
+              New Post
+            </button>
+          )}
         </div>
       </header>
 
@@ -437,62 +458,40 @@ export default function DashboardOverview() {
         />
       </section>
 
-      <section className="dash-grid growth-grid dash-animate">
-        <article className="dash-card dash-growth">
-          <div className="dash-section-title -mb-4">
+      <section className="dash-grid">
+        <article className="dash-card dash-platforms" aria-busy={loading}>
+          <div className="dash-section-title">
             <div>
-              <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                <span style={{ margin: 0 }}>Instagram growth</span>
-                <InfoHelp text="Performance trends and audience growth metrics synced directly from Meta Graph API" />
-              </div>
-              <h2>Account momentum</h2>
+              <span>All channels</span>
+              <h2>Publishing by platform</h2>
             </div>
-            <select
-              value={instagramAccountId}
-              onChange={(event) => setInstagramAccountId(event.target.value)}
-              aria-label="Instagram account"
-            >
-              <option value="all">All Instagram accounts</option>
-              {(growth.accounts || []).map((account) => (
-                <option value={account.id} key={account.id}>
-                  @{account.username || account.instagramBusinessId || "instagram"}
-                </option>
-              ))}
-            </select>
+            <p>{loading ? "Refreshing…" : `Last ${data.range || range} days`}</p>
           </div>
-
-          <div className="dash-growth-stats">
-            <MetricInline label="Followers" value={formatNumber(growthSummary.followers)} detail={formatDelta(growthSummary.followerDelta)} info="Total Instagram follower count and delta change during the selected time period" />
-            <MetricInline label="Reach" value={formatNumber(growthSummary.reach)} detail={`Last ${range} days`} info="Unique Instagram accounts that saw any of your posts or stories in the selected time range" />
-            <MetricInline
-              label="Profile views"
-              value={formatNumber(growthSummary.profileViews)}
-              detail={growthSummary.profileViews == null ? "Not returned by Meta" : "From Meta insights"}
-              info="Total visits to your Instagram business profile from Meta Insights"
-            />
-          </div>
-
-          {growthSummary.unavailableReason ? (
-            <div className="dash-note">
-              <HugeiconsIcon icon={Alert02Icon} size={15} strokeWidth={1.8} />
-              <span>{cleanInsightReason(growthSummary.unavailableReason)}</span>
-            </div>
-          ) : null}
-        </article>
-
-        <article className="dash-card dash-automation">
-          <div className="dash-card-head">
-            <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-            <span>Automation lift</span>
-            <InfoHelp text="Automated direct messages, captured sales leads, and new follower conversions" />
-          </div>
-            <HugeiconsIcon icon={ShieldCheckIcon} size={17} strokeWidth={1.8} />
-          </div>
-          <div className="dash-mini-grid">
-            <MetricInline label="DMs sent" value={formatNumber(automation.autodm?.messagesSent || 0)} detail="AutoDM" info="Automated direct messages triggered by comments and story interactions via AutoDM" />
-            <MetricInline label="Leads" value={formatNumber(automation.instapilot?.leadsCaptured || 0)} detail="InstaPilot" info="Qualified customer leads and contact information collected via InstaPilot AI bots" />
-            <MetricInline label="Followers gained" value={formatNumber(automation.autodm?.followersGained || 0)} detail="AutoDM tracked" info="Follower conversions driven by follow-gate DM automation flows" />
-          </div>
+          {data.platforms?.length ? (
+            <>
+              <table aria-label="Publishing by platform">
+                <thead><tr>
+                  <th scope="col">Platform</th>
+                  <th scope="col">Accounts</th>
+                  <th scope="col">Sent</th>
+                  <th scope="col">Failed</th>
+                  <th scope="col">Queued</th>
+                </tr></thead>
+                <tbody>
+                  {data.platforms.map(row => (
+                    <tr key={row.provider}>
+                      <th scope="row">{platformNames[row.provider] || row.provider}</th>
+                      <td>{row.accounts}</td>
+                      <td>{row.sent}</td>
+                      <td>{row.failed}</td>
+                      <td>{row.queued}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p>Cross-posts count once per platform. Accounts and queue show current totals.</p>
+            </>
+          ) : !error && <p>Connect a channel to see its publishing activity here.</p>}
         </article>
       </section>
 
@@ -742,6 +741,69 @@ export default function DashboardOverview() {
         </article>
       </section>
 
+      {growth.unavailable && <div className="dash-grid">Instagram insights unavailable.</div>}
+      {growth.accounts?.length > 0 && (
+        <details className="dash-instagram">
+          <summary>Instagram insights and automation</summary>
+      <section className="dash-grid growth-grid dash-animate">
+        <article className="dash-card dash-growth">
+          <div className="dash-section-title -mb-4">
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+                <span style={{ margin: 0 }}>Instagram growth</span>
+                <InfoHelp text="Performance trends and audience growth metrics synced directly from Meta Graph API" />
+              </div>
+              <h2>Account momentum</h2>
+            </div>
+            <select
+              value={instagramAccountId}
+              onChange={(event) => setInstagramAccountId(event.target.value)}
+              aria-label="Instagram account"
+            >
+              <option value="all">All Instagram accounts</option>
+              {(growth.accounts || []).map((account) => (
+                <option value={account.id} key={account.id}>
+                  @{account.username || account.instagramBusinessId || "instagram"}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="dash-growth-stats">
+            <MetricInline label="Followers" value={formatNumber(growthSummary.followers)} detail={formatDelta(growthSummary.followerDelta)} info="Total Instagram follower count and delta change during the selected time period" />
+            <MetricInline label="Reach" value={formatNumber(growthSummary.reach)} detail={`Last ${range} days`} info="Unique Instagram accounts that saw any of your posts or stories in the selected time range" />
+            <MetricInline
+              label="Profile views"
+              value={formatNumber(growthSummary.profileViews)}
+              detail={growthSummary.profileViews == null ? "Not returned by Meta" : "From Meta insights"}
+              info="Total visits to your Instagram business profile from Meta Insights"
+            />
+          </div>
+
+          {growthSummary.unavailableReason ? (
+            <div className="dash-note">
+              <HugeiconsIcon icon={Alert02Icon} size={15} strokeWidth={1.8} />
+              <span>{cleanInsightReason(growthSummary.unavailableReason)}</span>
+            </div>
+          ) : null}
+        </article>
+
+        <article className="dash-card dash-automation">
+          <div className="dash-card-head">
+            <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+            <span>Automation lift</span>
+            <InfoHelp text="Automated direct messages, captured sales leads, and new follower conversions" />
+          </div>
+            <HugeiconsIcon icon={ShieldCheckIcon} size={17} strokeWidth={1.8} />
+          </div>
+          <div className="dash-mini-grid">
+            <MetricInline label="DMs sent" value={formatNumber(automation.autodm?.messagesSent)} detail="AutoDM" info="Automated direct messages triggered by comments and story interactions via AutoDM" />
+            <MetricInline label="Leads" value={formatNumber(automation.instapilot?.leadsCaptured)} detail="InstaPilot" info="Qualified customer leads and contact information collected via InstaPilot AI bots" />
+            <MetricInline label="Followers gained" value={formatNumber(automation.autodm?.followersGained)} detail="AutoDM tracked" info="Follower conversions driven by follow-gate DM automation flows" />
+          </div>
+        </article>
+      </section>
+
       <section className="dash-grid media-grid dash-animate">
         <article className="dash-card dash-top-content">
           <div className="dash-section-title">
@@ -776,6 +838,9 @@ export default function DashboardOverview() {
           </div>
         </article>
       </section>
+
+        </details>
+      )}
 
       <ComposerModal
         isOpen={composerOpen}
@@ -974,6 +1039,26 @@ function DashboardStyles() {
 
       .primary-grid .dash-metric strong {
         margin-top: 6px;
+      }
+
+      .dash-instagram { max-width: 1200px; margin: 0 auto 16px; }
+      .dash-instagram summary { font-weight: 600; cursor: pointer; padding: 12px 0; }
+      .dash-platforms { min-width: 0; }
+      .dash-platforms table {
+        width: 100%; border-collapse: collapse; font-size: 14px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dash-platforms :is(th,td) {
+        padding: 10px 0; text-align: right; border-bottom: 1px solid var(--dust, #dedad4);
+      }
+      .dash-platforms th:first-child { text-align: left; }
+      .dash-platforms p, .dash-platforms thead th { font-size: 12px; color: var(--slate,#626260); }
+      .dash-platforms > p { margin: 12px 0 0; }
+      @media (max-width: 560px) {
+        .dash-platforms table { font-size: 12px; }
+        .dash-platforms thead th { font-size: 11px; }
+        .dash-platforms th:first-child { max-width: 80px; overflow-wrap: anywhere; }
+        .dash-platforms :is(th,td) { padding-inline: 2px; }
       }
 
       .growth-grid {
@@ -1533,9 +1618,8 @@ function DashboardStyles() {
 
       .dash-skeleton,
       .dash-skeleton-card {
-        background: linear-gradient(90deg, rgba(17,17,17,0.03) 25%, rgba(17,17,17,0.06) 37%, rgba(17,17,17,0.03) 63%);
-        background-size: 400% 100%;
-        animation: dash-shimmer 1.4s ease-in-out infinite;
+        background: rgba(17,17,17,0.05);
+        max-width: 100%;
       }
 
       .dash-skeleton.title { width: 360px; height: 66px; border-radius: 8px; }
@@ -1546,10 +1630,6 @@ function DashboardStyles() {
       .dash-skeleton.line.short { width: 48%; margin-top: 18px; margin-bottom: 0; }
       .dash-skeleton.number { width: 42%; height: 42px; border-radius: 8px; }
 
-      @keyframes dash-shimmer {
-        0% { background-position: -200% 0; }
-        100% { background-position: 200% 0; }
-      }
 
       @media (prefers-reduced-motion: reduce) {
         .dash-btn,

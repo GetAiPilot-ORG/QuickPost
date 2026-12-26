@@ -221,4 +221,75 @@ async function postToThreads(accessToken, threadsUserId, caption, mediaUrl, medi
   };
 }
 
-export { postToThreads };
+/**
+ * Publish a reply to an existing Threads post or comment using reply_to_id.
+ * Requires threads_manage_replies and threads_content_publish scopes.
+ *
+ * @param {string} accessToken
+ * @param {string} threadsUserId
+ * @param {string} replyToId
+ * @param {string} text
+ */
+async function replyToThreadsComment(accessToken, threadsUserId, replyToId, text) {
+  const targetUserId = threadsUserId || 'me';
+  const containerRes = await axios.post(
+    `${THREADS_API_URL}/${targetUserId}/threads`,
+    null,
+    {
+      params: {
+        media_type: 'TEXT',
+        text,
+        reply_to_id: replyToId,
+        access_token: accessToken,
+      },
+    }
+  );
+
+  const creationId = containerRes.data?.id;
+  if (!creationId) {
+    throw new Error('Failed to create Threads reply container');
+  }
+
+  await new Promise((r) => setTimeout(r, 1000));
+
+  try {
+    const publishRes = await axios.post(
+      `${THREADS_API_URL}/${targetUserId}/threads_publish`,
+      null,
+      {
+        params: {
+          creation_id: creationId,
+          access_token: accessToken,
+        },
+      }
+    );
+    return {
+      success: true,
+      postId: publishRes.data?.id || creationId,
+      platform: 'Threads',
+    };
+  } catch (err) {
+    const msg = err.response?.data?.error?.message || '';
+    if (/not finished|not ready|in progress/i.test(msg)) {
+      await waitForContainerReady(accessToken, creationId, 30_000, 2_000);
+      const retryRes = await axios.post(
+        `${THREADS_API_URL}/${targetUserId}/threads_publish`,
+        null,
+        {
+          params: {
+            creation_id: creationId,
+            access_token: accessToken,
+          },
+        }
+      );
+      return {
+        success: true,
+        postId: retryRes.data?.id || creationId,
+        platform: 'Threads',
+      };
+    }
+    throw err;
+  }
+}
+
+export { postToThreads, replyToThreadsComment };

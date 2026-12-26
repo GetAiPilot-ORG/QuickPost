@@ -22,6 +22,7 @@ import {
   syncAutomationInsights,
 } from '../services/autodm.js';
 import { requireFeature, requireResourceCapacity } from '../middleware/entitlements.js';
+import { requireWorkspaceConnector, requireWorkspaceEditor } from '../middleware/workspaceAuth.js';
 
 
 const router = express.Router();
@@ -93,6 +94,7 @@ router.get('/status', authenticateUser, async (req, res) => {
 router.post(
   '/import-instagram',
   authenticateUser,
+  requireWorkspaceConnector,
   requireFeature('autodm'),
   requireResourceCapacity('autodm_accounts', 'instagram_accounts', { is_connected: true }),
   async (req, res) => {
@@ -112,7 +114,7 @@ router.post(
   },
 );
 
-router.post('/oauth-start', authenticateUser, async (req, res) => {
+router.post('/oauth-start', authenticateUser, requireWorkspaceConnector, async (req, res) => {
   try {
     const redirectTo = await startAutoDMInstagramOAuth(
       req.user,
@@ -166,6 +168,7 @@ import { supermailbox } from '../services/supermailbox.js';
 router.post(
   '/automations',
   authenticateUser,
+  requireWorkspaceEditor,
   requireFeature('autodm'),
   requireResourceCapacity('autodm_automations', 'automations'),
   async (req, res) => {
@@ -195,7 +198,7 @@ router.post(
   },
 );
 
-router.patch('/automations/:id', authenticateUser, requireFeature('autodm'), async (req, res) => {
+router.patch('/automations/:id', authenticateUser, requireWorkspaceEditor, requireFeature('autodm'), async (req, res) => {
   try {
     const automation = await updateAutomationForUser(req.user, req.params.id, req.body || {});
     res.json({ success: true, automation });
@@ -208,7 +211,7 @@ router.patch('/automations/:id', authenticateUser, requireFeature('autodm'), asy
   }
 });
 
-router.delete('/automations/:id', authenticateUser, async (req, res) => {
+router.delete('/automations/:id', authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
     await deleteAutomationForUser(req.user, req.params.id);
     res.json({ success: true });

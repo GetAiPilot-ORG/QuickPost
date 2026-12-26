@@ -33,7 +33,8 @@ import { resolveSocialPublishChannels, setAggregateResult } from '../utils/socia
  */
 export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, filePaths, channels, platData, mediaType) {
   try {
-    const tokens = await getTokensForUser(userId);
+    const workspaceId = platData?.workspaceId || null;
+    const tokens = await getTokensForUser(userId, workspaceId);
     const isVideo = mediaType === 'video';
     const primaryMediaUrl = mediaUrls[0];
     const hasInstagramChannel = (channels || []).some((channel) =>
@@ -93,7 +94,7 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
       platformPromises.push(
         (async () => {
           try {
-            const validTokenInfo = await pinterestOAuth.getValidAccessToken(userId, targetAccountId);
+            const validTokenInfo = await pinterestOAuth.getValidAccessToken(userId, targetAccountId, workspaceId);
             const chosenBoard = (platData?.pinterest?.boardId && platData?.pinterest?.boardId !== 'default' ? platData.pinterest.boardId : null) || validTokenInfo.boardId || account.boardId;
             const activeAccount = {
               ...account,
@@ -226,7 +227,7 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
             // Refresh token right before posting (BUG 4 FIX)
             let ytTokens = account;
             try {
-              const freshAccessToken = await googleOAuth.getValidAccessToken(userId, account.id);
+              const freshAccessToken = await googleOAuth.getValidAccessToken(userId, account.id, workspaceId);
               ytTokens = { ...account, accessToken: freshAccessToken };
             } catch (tokenErr) {
               console.warn(`⚠️ [postingService] Could not refresh YouTube token: ${tokenErr.message}. Using stored token.`);
@@ -284,7 +285,7 @@ export async function executeBroadcast(broadcastId, userId, caption, mediaUrls, 
         (async () => {
           let gbpTokens = account;
           try {
-            const freshAccessToken = await googleBusinessOAuth.getValidAccessToken(userId, account.id);
+            const freshAccessToken = await googleBusinessOAuth.getValidAccessToken(userId, account.id, workspaceId);
             gbpTokens = { ...account, accessToken: freshAccessToken };
           } catch (tokenErr) {
             console.warn(`⚠️ [postingService] Could not refresh GBP token: ${tokenErr.message}. Using stored token.`);

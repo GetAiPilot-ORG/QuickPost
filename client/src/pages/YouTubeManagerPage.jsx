@@ -308,7 +308,8 @@ export default function YouTubeManagerPage() {
       setError("Please log in again before reconnecting YouTube.");
       return;
     }
-    window.location.href = `/api/auth/youtube?token=${encodeURIComponent(token)}`;
+    const wsId = localStorage.getItem("qp_active_workspace_id");
+    window.location.href = `/api/auth/youtube?token=${encodeURIComponent(token)}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ""}`;
   };
 
   const pageBackground = "var(--canvas)";

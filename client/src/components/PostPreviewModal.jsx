@@ -3,8 +3,9 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../context/AuthContext';
 import apiClient from '../utils/apiClient';
 import { resolvePostMetrics, formatMetricCount } from '../utils/postMetrics';
+import { formatUserFriendlyError } from '../utils/errorMessages';
 import {
-  X,
+  X, AlertCircle,
   Clock, Heart, MessageCircle, Share2, Bookmark,
   MoreHorizontal, MoreVertical, Send,
   Repeat, MessageSquare, Plus, Music2,
@@ -1170,10 +1171,14 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                     const rowResult = getPlatformResult(post, p.id, p.channel);
                     const rowName = rowResult?.username || getAccountUsername(rowAccount);
                     const rowPicture = rowResult?.profilePicture || getAccountPicture(rowAccount);
+                    const friendlyRowError = !p.success && post.status !== 'scheduled'
+                      ? formatUserFriendlyError(p.error || post.last_error, p.id)
+                      : '';
                     return (
                     <button
                       key={p.key || p.id}
                       onClick={() => handlePlatformChange(i)}
+                      title={friendlyRowError || undefined}
                       className={`post-preview-platform-option w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl transition-all duration-200 ${
                         i === activePlatformIdx
                         ? 'bg-white shadow-lg shadow-gray-200/50 border border-gray-100 scale-[1.02]'
@@ -1194,6 +1199,11 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                         <p className={`text-[10px] font-bold uppercase tracking-wider ${p.success ? 'text-green-600' : post.status === 'scheduled' ? 'text-blue-600' : 'text-red-500'}`}>
                           {p.success ? 'Success' : isRetrying ? 'Retrying' : post.status === 'scheduled' ? 'Scheduled' : 'Failed'}
                         </p>
+                        {friendlyRowError && (
+                          <p className="mt-0.5 line-clamp-2 text-[10.5px] font-medium text-red-600 normal-case leading-snug">
+                            {friendlyRowError}
+                          </p>
+                        )}
                       </div>
                     </button>
                   );
@@ -1245,6 +1255,19 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
               </div>
             ) : (
               <div className="post-preview-main-inner p-8">
+                {!activePlatform.success && post.status !== 'scheduled' && !isRetrying && (
+                  <div className="mb-6 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 px-4 py-3.5 text-red-800">
+                    <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+                    <div className="min-w-0 text-xs leading-relaxed">
+                      <p className="font-bold text-red-900">{activePlatform.name} publishing failed</p>
+                      <p className="mt-0.5 break-words">
+                        {formatUserFriendlyError(activePlatform.error || post.last_error, activePlatform.id) ||
+                          'Publishing failed on this channel. Please verify the channel settings and try again.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 {/* Phone preview area */}
                 <div className="post-preview-stage flex flex-col lg:flex-row gap-10 items-start justify-center">
 
@@ -1260,20 +1283,29 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                       user={user}
                     >
                       {(() => {
+                        const isNonVideoMediaUrl = (url) => {
+                          const s = String(url || '').trim();
+                          if (!s) return true;
+                          if (/\.(jpg|jpeg|png|gif|webp|avif|svg)(\?|#|$)/i.test(s) || /\/image\/upload\//i.test(s)) {
+                            return true;
+                          }
+                          return /^https?:\/\/(www\.)?(youtube\.com|youtu\.be|instagram\.com|facebook\.com|fb\.watch|threads\.(net|com)|tiktok\.com|x\.com|twitter\.com|bsky\.app|pinterest\.com|linkedin\.com|reddit\.com)\b/i.test(s);
+                        };
                         const isImage = post.media_type === 'image' || /\.(jpg|jpeg|png|gif|webp)$/i.test(post.video_filename || '');
+                        const playableVideoUrl = !isImage && !isNonVideoMediaUrl(post.media_url) ? post.media_url : null;
                         const displayUrl = post.thumbnail_url || post.media_url;
                         const isThreadsPreview = activePlatform?.id === 'threads';
 
                         const activePlatId = activePlatform?.id;
                         const activeResult = getPlatformResult(post, activePlatId, activePlatform?.channel);
-                        const liveUrl = activeResult?.url || post[`${activePlatId}_url`] || post[`${activePlatId}_shorts_url`];
-                        const ytVideoId = activeResult?.videoId || post.youtube_video_id;
+                        const liveUrl = activeResult?.url || activeResult?.videoUrl || activeResult?.shortsUrl || post[`${activePlatId}_url`] || post[`${activePlatId}_shorts_url`];
+                        const ytVideoId = activeResult?.videoId || post.youtube_video_id || post.platform_data?.youtube?.videoId;
 
                         // ── Live Embeds for Published Posts ──
                         if (post.status !== 'scheduled' && activePlatId === 'youtube' && (ytVideoId || liveUrl)) {
                           const embedId = ytVideoId || (liveUrl ? liveUrl.match(/(?:v=|\/shorts\/|\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/)?.[1] : null);
-                          // If post has direct video file URL or image, prefer direct media player to prevent YouTube third-party embed restriction errors
-                          if (embedId && !post.media_url && !post.thumbnail_url) {
+                          // Prefer direct playable video file when available; otherwise fall back to YouTube embed instead of trying to play a thumbnail image in <video>
+                          if (embedId && !playableVideoUrl) {
                             return (
                               <iframe
                                 src={`https://www.youtube-nocookie.com/embed/${embedId}?autoplay=0&rel=0&enablejsapi=1`}
@@ -1358,10 +1390,10 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                         }
 
                         if (displayUrl) {
-                          if (!isImage) {
+                          if (!isImage && playableVideoUrl) {
                             return (
                               <video
-                                src={post.media_url || displayUrl}
+                                src={playableVideoUrl}
                                 poster={post.thumbnail_url || undefined}
                                 className={isThreadsPreview ? "w-full h-auto object-contain bg-white" : "w-full h-full object-contain bg-black"}
                                 autoPlay
@@ -1375,7 +1407,7 @@ export default function PostPreviewModal({ post, onClose, onDelete }) {
                               />
                             );
                           }
-                          
+
                           return (
                             <img
                               src={displayUrl}

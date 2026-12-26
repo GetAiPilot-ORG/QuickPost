@@ -97,12 +97,16 @@ Deno.serve(async (request: Request) => {
     // Prefer the frontend URL sent by the browser (supports both live & ngrok).
     // Fall back to the environment variable if not provided.
     let bodyFrontendUrl: string | undefined;
+    let bodyWorkspaceId: string | null = null;
     let forceReconnect = false;
     if (request.method === 'POST') {
       try {
         const body = await request.json();
         if (body?.frontendUrl && typeof body.frontendUrl === 'string') {
           bodyFrontendUrl = body.frontendUrl;
+        }
+        if (body?.workspaceId && typeof body.workspaceId === 'string') {
+          bodyWorkspaceId = body.workspaceId;
         }
         forceReconnect = body?.forceReconnect === true;
       } catch {
@@ -117,6 +121,7 @@ Deno.serve(async (request: Request) => {
     const statePayload = {
       uid: user.id,
       email: user.email ?? null,
+      workspaceId: bodyWorkspaceId,
       iat: Date.now(),
       nonce: crypto.randomUUID(),
       redirect: frontendUrl,

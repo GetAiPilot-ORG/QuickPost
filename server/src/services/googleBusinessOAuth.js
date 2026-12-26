@@ -221,18 +221,26 @@ class GoogleBusinessOAuthService {
    * @param {string} userId - User's UUID
    * @returns {Promise<string>} Valid access token
    */
-  async getValidAccessToken(userId, accountId = null) {
+  async getValidAccessToken(userId, accountId = null, workspaceId = null) {
     try {
       console.log(
         `🔍 [GOOGLE_BUSINESS_OAUTH] Fetching tokens for user ${userId} from DB...`,
       );
-      let query = supabase
-        .from("social_tokens")
-        .select("*")
-        .eq("user_id", userId)
-        .eq("provider", "googleBusiness");
-      if (accountId) query = query.eq("id", accountId);
-      const { data, error } = await query.limit(1).single();
+      const buildQuery = (useWorkspace) => {
+        let query = supabase
+          .from("social_tokens")
+          .select("*")
+          .eq("provider", "googleBusiness");
+        query = useWorkspace && workspaceId
+          ? query.eq("workspace_id", workspaceId)
+          : query.eq("user_id", userId);
+        if (accountId) query = query.eq("id", accountId);
+        return query.limit(1).maybeSingle();
+      };
+      let { data, error } = await buildQuery(Boolean(workspaceId));
+      if (!data && workspaceId) {
+        ({ data, error } = await buildQuery(false));
+      }
       console.log("✅ [GOOGLE_BUSINESS_OAUTH] DB fetch complete. Token found:", !!data);
 
       if (error || !data) {
@@ -276,8 +284,7 @@ class GoogleBusinessOAuthService {
               : data.token_expiry,
             updated_at: new Date().toISOString(),
           })
-          .eq("id", data.id)
-          .eq("user_id", userId);
+          .eq("id", data.id);
 
         return refreshed.accessToken;
       }

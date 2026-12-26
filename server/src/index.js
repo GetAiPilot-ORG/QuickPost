@@ -31,6 +31,7 @@ import autodmRouter from './routes/autodm.js';
 import billingRouter from './routes/billing.js';
 import youtubeRouter from './routes/youtube.js';
 import inboxRouter from './routes/inbox.js';
+import workspacesRouter from './routes/workspaces.js';
 import { initScheduler } from './services/scheduler.js';
 import { initAutoDMFollowups } from './services/autodmFollowupScheduler.js';
 import supabase from './services/supabase.js';
@@ -69,7 +70,7 @@ const corsOptions = {
   origin: allowedOrigins,
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'ngrok-skip-browser-warning', 'X-Requested-With']
+  allowedHeaders: ['Content-Type', 'Authorization', 'ngrok-skip-browser-warning', 'X-Requested-With', 'X-Workspace-Id']
 };
 
 app.use(cors(corsOptions));
@@ -109,6 +110,7 @@ app.use('/api/autodm', autodmRouter);
 app.use('/api/billing', billingRouter);
 app.use('/api/youtube', youtubeRouter);
 app.use('/api', inboxRouter);
+app.use('/api', workspacesRouter);
 
 // SSE Endpoint for InstaPilot Realtime
 app.get('/api/instapilot/stream', (req, res) => {
@@ -493,12 +495,13 @@ async function handleWebhookLogRecord(log) {
           .eq('id', logId);
       }
     } catch (e) {
-      console.error(`[${logId}] ❌ Webhook processing failed:`, e.message || e);
-      await supabase
-        .from('webhook_logs')
-        .update({ processed: true, processing_error: e.message || String(e) })
-        .eq('id', logId)
-        .catch(() => {});
+      console.error(`[${logId}] ❌ Webhook processing failed:`, e.message || String(e));
+      try {
+        await supabase
+          .from('webhook_logs')
+          .update({ processed: true, processing_error: e.message || String(e) })
+          .eq('id', logId);
+      } catch {}
     } finally {
       inFlightWebhookLogs.delete(logId);
     }

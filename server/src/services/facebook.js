@@ -30,7 +30,7 @@ async function postToFacebook(accessToken, pageId, caption, imageUrls) {
           access_token: accessToken,
         }
       );
-      return { success: true, postId: response.data.id };
+      return { success: true, postId: response.data.post_id || response.data.id };
     }
 
     if (urls.length === 1) {
@@ -43,7 +43,7 @@ async function postToFacebook(accessToken, pageId, caption, imageUrls) {
           access_token: accessToken,
         }
       );
-      return { success: true, postId: response.data.id };
+      return { success: true, postId: response.data.post_id || response.data.id };
     }
 
     // Multiple images post

@@ -1,5 +1,6 @@
 import express from "express";
 import { authenticateUser } from "../middleware/authenticateUser.js";
+import { requireWorkspaceEditor } from "../middleware/workspaceAuth.js";
 import supabase, { getConnectedAccounts } from "../services/supabase.js";
 import googleOAuth from "../services/googleOAuth.js";
 import { reconcileYouTubeChannelStats } from "../utils/youtubeStats.js";
@@ -8,11 +9,13 @@ const router = express.Router();
 
 router.get("/accounts", authenticateUser, async (req, res) => {
   try {
+    const ownerUserId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const connected = await getConnectedAccounts(req.user);
     const accounts = connected.youtubeAccounts || [];
     const enriched = await Promise.all(accounts.map(async (account) => {
       try {
-        const accessToken = await googleOAuth.getValidAccessToken(req.user.userId, account.id);
+        const accessToken = await googleOAuth.getValidAccessToken(ownerUserId, account.id, workspaceId);
         const rawHealth = await googleOAuth.getChannelHealth(accessToken);
         const videos = await googleOAuth.listChannelUploads(accessToken, rawHealth.uploadsPlaylistId);
         const health = reconcileYouTubeChannelStats(rawHealth, videos);
@@ -56,7 +59,7 @@ router.get("/accounts", authenticateUser, async (req, res) => {
   }
 });
 
-router.patch("/videos/:videoId/visibility", authenticateUser, async (req, res) => {
+router.patch("/videos/:videoId/visibility", authenticateUser, requireWorkspaceEditor, async (req, res) => {
   const { accountId, privacyStatus } = req.body || {};
   if (!accountId) return res.status(400).json({ success: false, error: "YouTube account is required" });
   if (!["public", "private", "unlisted"].includes(privacyStatus)) {
@@ -64,7 +67,9 @@ router.patch("/videos/:videoId/visibility", authenticateUser, async (req, res) =
   }
 
   try {
-    const accessToken = await googleOAuth.getValidAccessToken(req.user.userId, accountId);
+    const ownerUserId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
+    const accessToken = await googleOAuth.getValidAccessToken(ownerUserId, accountId, workspaceId);
     const nextStatus = await googleOAuth.updateVideoVisibility(accessToken, req.params.videoId, privacyStatus);
     res.json({ success: true, privacyStatus: nextStatus });
   } catch (error) {

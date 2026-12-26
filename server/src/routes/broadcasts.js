@@ -1,6 +1,7 @@
 import express from 'express';
 import axios from 'axios';
 import { authenticateUser } from '../middleware/authenticateUser.js';
+import { requireWorkspaceEditor } from '../middleware/workspaceAuth.js';
 import { getEntitlements } from '../services/entitlements.js';
 import supabase from '../services/supabase.js';
 import { decryptToken as decryptTokenEncryption } from '../services/tokenEncryption.js';
@@ -106,7 +107,7 @@ async function fetchInstagramMediaInsights(graphBase, mediaId, accessToken) {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function resolveInstagramAccessToken(userId, targetAccountId = null) {
+async function resolveInstagramAccessToken(userId, targetAccountId = null, workspaceId = null) {
   if (targetAccountId) {
     const idStr = String(targetAccountId).trim();
     const isUuid = UUID_REGEX.test(idStr);
@@ -114,15 +115,17 @@ async function resolveInstagramAccessToken(userId, targetAccountId = null) {
       ? `account_id.eq.${idStr},instagram_business_id.eq.${idStr},id.eq.${idStr}`
       : `account_id.eq.${idStr},instagram_business_id.eq.${idStr}`;
 
-    const { data: exactSocial } = await supabase
+    let exactSocialQuery = supabase
       .from('social_tokens')
       .select('access_token')
-      .eq('user_id', userId)
       .eq('provider', 'instagram')
       .or(socialFilter)
       .order('updated_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    exactSocialQuery = workspaceId
+      ? exactSocialQuery.eq('workspace_id', workspaceId)
+      : exactSocialQuery.eq('user_id', userId);
+    const { data: exactSocial } = await exactSocialQuery.maybeSingle();
     const token = safeDecryptBroadcastToken(exactSocial?.access_token);
     if (token) return token;
 
@@ -130,38 +133,44 @@ async function resolveInstagramAccessToken(userId, targetAccountId = null) {
       ? `id.eq.${idStr},instagram_business_account_id.eq.${idStr},page_id.eq.${idStr}`
       : `instagram_business_account_id.eq.${idStr},page_id.eq.${idStr}`;
 
-    const { data: exactIg } = await supabase
+    let exactIgQuery = supabase
       .from('instagram_accounts')
       .select('access_token_encrypted')
-      .eq('user_id', userId)
       .eq('is_connected', true)
       .or(igFilter)
       .order('updated_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    exactIgQuery = workspaceId
+      ? exactIgQuery.eq('workspace_id', workspaceId)
+      : exactIgQuery.eq('user_id', userId);
+    const { data: exactIg } = await exactIgQuery.maybeSingle();
     const igToken = safeDecryptBroadcastToken(exactIg?.access_token_encrypted);
     if (igToken) return igToken;
   }
 
-  const { data: fallbackSocial } = await supabase
+  let fallbackSocialQuery = supabase
     .from('social_tokens')
     .select('access_token')
-    .eq('user_id', userId)
     .eq('provider', 'instagram')
     .order('updated_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .limit(1);
+  fallbackSocialQuery = workspaceId
+    ? fallbackSocialQuery.eq('workspace_id', workspaceId)
+    : fallbackSocialQuery.eq('user_id', userId);
+  const { data: fallbackSocial } = await fallbackSocialQuery.maybeSingle();
   const socialToken = safeDecryptBroadcastToken(fallbackSocial?.access_token);
   if (socialToken) return socialToken;
 
-  const { data: fallbackIg } = await supabase
+  let fallbackIgQuery = supabase
     .from('instagram_accounts')
     .select('access_token_encrypted')
-    .eq('user_id', userId)
     .eq('is_connected', true)
     .order('updated_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .limit(1);
+  fallbackIgQuery = workspaceId
+    ? fallbackIgQuery.eq('workspace_id', workspaceId)
+    : fallbackIgQuery.eq('user_id', userId);
+  const { data: fallbackIg } = await fallbackIgQuery.maybeSingle();
   return safeDecryptBroadcastToken(fallbackIg?.access_token_encrypted) || process.env.INSTAGRAM_ACCESS_TOKEN || null;
 }
 
@@ -173,14 +182,16 @@ async function resolveInstagramAccessToken(userId, targetAccountId = null) {
  */
 router.get('/broadcasts', authenticateUser, async (req, res) => {
   try {
-    const userId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const { status } = req.query;
 
-    const entitlements = await getEntitlements(req.user.authUserId || userId);
+    const entitlements = await getEntitlements(userId);
     let broadcasts = await getBroadcasts(
       userId,
       status || null,
       entitlements.limits.history_days,
+      workspaceId,
     );
 
     // ── Live YouTube API Post Sync ──
@@ -192,7 +203,7 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
 
       for (const account of ytAccounts) {
         try {
-          const accessToken = await googleOAuth.getValidAccessToken(userId, account.id);
+          const accessToken = await googleOAuth.getValidAccessToken(userId, account.id, workspaceId);
           const health = await googleOAuth.getChannelHealth(accessToken);
           if (health?.uploadsPlaylistId) {
             const liveVideos = await googleOAuth.listChannelUploads(accessToken, health.uploadsPlaylistId, 20);
@@ -315,7 +326,7 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
         const targetIgId = account.instagram_business_id || account.id;
         if (!targetIgId) continue;
         try {
-          const accessToken = await resolveInstagramAccessToken(userId, targetIgId);
+          const accessToken = await resolveInstagramAccessToken(userId, targetIgId, workspaceId);
           if (accessToken) {
             const isDirectToken = accessToken.startsWith('IG') || accessToken.startsWith('IGA');
             const graphEndpoint = isDirectToken
@@ -486,15 +497,21 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
       for (const account of fbAccounts) {
         if (!account.id) continue;
         try {
-          const { data: tokenRow } = await supabase
-            .from('social_tokens')
-            .select('access_token')
-            .eq('user_id', userId)
-            .eq('provider', 'facebook')
-            .eq('account_id', account.id)
-            .maybeSingle();
+          const fbPageId = account.pageId || account.accountId || account.id;
+          let accessToken = safeDecryptBroadcastToken(account.accessToken);
+          if (!accessToken) {
+            let fbTokQ = supabase
+              .from('social_tokens')
+              .select('access_token')
+              .eq('provider', 'facebook')
+              .or(`id.eq.${account.id},account_id.eq.${fbPageId}`)
+              .limit(1);
+            fbTokQ = workspaceId ? fbTokQ.eq('workspace_id', workspaceId) : fbTokQ.eq('user_id', userId);
+            const { data: tokenRow } = await fbTokQ.maybeSingle();
+            accessToken = safeDecryptBroadcastToken(tokenRow?.access_token);
+          }
 
-          const accessToken = safeDecryptBroadcastToken(tokenRow?.access_token) || process.env.FACEBOOK_ACCESS_TOKEN;
+          accessToken = accessToken || process.env.FACEBOOK_ACCESS_TOKEN;
           if (accessToken) {
             const fbRes = await axios.get(
               `https://graph.facebook.com/v19.0/${account.id}/published_posts`,
@@ -770,10 +787,11 @@ router.get('/broadcasts', authenticateUser, async (req, res) => {
  */
 router.get('/broadcasts/queue', authenticateUser, async (req, res) => {
   try {
-    const userId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const [broadcasts, stats] = await Promise.all([
-      getScheduledBroadcasts(userId),
-      getScheduledStats(userId),
+      getScheduledBroadcasts(userId, workspaceId),
+      getScheduledStats(userId, workspaceId),
     ]);
     res.json({ success: true, broadcasts, stats });
   } catch (error) {
@@ -789,7 +807,8 @@ router.get('/broadcasts/queue', authenticateUser, async (req, res) => {
  */
 router.get('/broadcasts/stats', authenticateUser, async (req, res) => {
   try {
-    const stats = await getScheduledStats(req.user.userId);
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const stats = await getScheduledStats(userId, req.user.workspaceId || null);
     res.json({ success: true, ...stats });
   } catch (error) {
     res.status(500).json({ success: false, error: 'Failed to fetch stats' });
@@ -804,7 +823,8 @@ router.get('/broadcasts/stats', authenticateUser, async (req, res) => {
 router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   try {
-    const userId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const platform = String(req.query.platform || '').split(':')[0].toLowerCase();
     const postId = String(req.query.postId || '').replace(/^(ig_live_|fb_live_|yt_live_)/, '').trim();
     const accountId = req.query.accountId ? String(req.query.accountId).trim() : null;
@@ -814,7 +834,7 @@ router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
     }
 
     if (platform === 'instagram') {
-      const accessToken = await resolveInstagramAccessToken(userId, accountId);
+      const accessToken = await resolveInstagramAccessToken(userId, accountId, workspaceId);
       if (!accessToken) {
         return res.json({ success: true, metrics: {}, recentComments: [] });
       }
@@ -915,10 +935,10 @@ router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
       let fbQuery = supabase
         .from('social_tokens')
         .select('access_token')
-        .eq('user_id', userId)
         .eq('provider', 'facebook')
         .order('updated_at', { ascending: false })
         .limit(1);
+      fbQuery = workspaceId ? fbQuery.eq('workspace_id', workspaceId) : fbQuery.eq('user_id', userId);
       if (accountId) {
         const fbFilter = UUID_REGEX.test(accountId)
           ? `account_id.eq.${accountId},page_id.eq.${accountId},id.eq.${accountId}`
@@ -935,15 +955,33 @@ router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
       let recentComments = [];
 
       try {
-        const fbRes = await axios.get(`https://graph.facebook.com/v19.0/${postId}`, {
-          params: {
-            access_token: accessToken,
-            fields: 'id,reactions.summary(true),comments.summary(true),shares',
-          },
-          timeout: 5000,
-        });
+        let fbRes;
+        try {
+          fbRes = await axios.get(`https://graph.facebook.com/v19.0/${postId}`, {
+            params: {
+              access_token: accessToken,
+              fields: 'id,reactions.summary(true),comments.summary(true),shares',
+            },
+            timeout: 5000,
+          });
+        } catch (fieldsErr) {
+          const msg = String(fieldsErr.response?.data?.error?.message || '');
+          if (fieldsErr.response?.data?.error?.code === 100 && /(shares|reactions)/i.test(msg)) {
+            fbRes = await axios.get(`https://graph.facebook.com/v19.0/${postId}`, {
+              params: {
+                access_token: accessToken,
+                fields: 'id,likes.summary(true),comments.summary(true)',
+              },
+              timeout: 5000,
+            });
+          } else {
+            throw fieldsErr;
+          }
+        }
         if (fbRes.data?.reactions?.summary?.total_count !== undefined) {
           metrics.likes = Number(fbRes.data.reactions.summary.total_count) || 0;
+        } else if (fbRes.data?.likes?.summary?.total_count !== undefined) {
+          metrics.likes = Number(fbRes.data.likes.summary.total_count) || 0;
         }
         if (fbRes.data?.comments?.summary?.total_count !== undefined) {
           metrics.comments = Number(fbRes.data.comments.summary.total_count) || 0;
@@ -976,7 +1014,7 @@ router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
     if (platform === 'youtube') {
       const { default: googleOAuth } = await import('../services/googleOAuth.js');
       const { google } = await import('googleapis');
-      const accessToken = await googleOAuth.getValidAccessToken(userId, accountId);
+      const accessToken = await googleOAuth.getValidAccessToken(userId, accountId, workspaceId);
       if (!accessToken) {
         return res.json({ success: true, metrics: {}, recentComments: [] });
       }
@@ -1038,9 +1076,10 @@ router.get('/broadcasts/post-metrics', authenticateUser, async (req, res) => {
  * @access  Protected
  * @body    { caption?, scheduledFor?, userTimezone?, selectedChannels? }
  */
-router.patch('/broadcasts/:id', authenticateUser, async (req, res) => {
+router.patch('/broadcasts/:id', authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
-    const userId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const { id } = req.params;
     const { caption, scheduledFor, userTimezone, selectedChannels } = req.body;
 
@@ -1053,7 +1092,7 @@ router.patch('/broadcasts/:id', authenticateUser, async (req, res) => {
       scheduledFor,
       userTimezone,
       selectedChannels,
-    });
+    }, workspaceId);
 
     res.json({ success: true, broadcast: updated });
   } catch (error) {
@@ -1070,10 +1109,10 @@ router.patch('/broadcasts/:id', authenticateUser, async (req, res) => {
  * @desc    Cancel a scheduled or failed broadcast
  * @access  Protected
  */
-router.post('/broadcasts/:id/cancel', authenticateUser, async (req, res) => {
+router.post('/broadcasts/:id/cancel', authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
     const { id } = req.params;
-    const cancelled = await cancelBroadcast(id, req.user.userId);
+    const cancelled = await cancelBroadcast(id, req.user.workspaceOwnerId || req.user.userId, req.user.workspaceId || null);
     res.json({ success: true, broadcast: cancelled });
   } catch (error) {
     const isClientError = error.message?.includes('Cannot cancel') || error.message?.includes('not found');
@@ -1089,10 +1128,10 @@ router.post('/broadcasts/:id/cancel', authenticateUser, async (req, res) => {
  * @desc    Manually retry a failed broadcast
  * @access  Protected
  */
-router.post('/broadcasts/:id/retry', authenticateUser, async (req, res) => {
+router.post('/broadcasts/:id/retry', authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
     const { id } = req.params;
-    const retried = await retryFailedBroadcast(id, req.user.userId);
+    const retried = await retryFailedBroadcast(id, req.user.workspaceOwnerId || req.user.userId, req.user.workspaceId || null);
     res.json({ success: true, broadcast: retried, message: 'Post queued for retry. It will publish within 30 seconds.' });
   } catch (error) {
     const isClientError = error.message?.includes('Cannot retry') || error.message?.includes('not found');
@@ -1108,10 +1147,11 @@ router.post('/broadcasts/:id/retry', authenticateUser, async (req, res) => {
  * @desc    Delete a broadcast from history
  * @access  Protected
  */
-router.delete('/broadcasts/:id', authenticateUser, async (req, res) => {
+router.delete('/broadcasts/:id', authenticateUser, requireWorkspaceEditor, async (req, res) => {
   try {
     const { id } = req.params;
-    const userId = req.user.userId;
+    const userId = req.user.workspaceOwnerId || req.user.userId;
+    const workspaceId = req.user.workspaceId || null;
     const deleteFromPlatform = req.query.deleteFromPlatform !== 'false';
 
     // First get the broadcast to verify ownership
@@ -1122,7 +1162,8 @@ router.delete('/broadcasts/:id', authenticateUser, async (req, res) => {
       return res.status(404).json({ success: false, error: 'Broadcast not found' });
     }
 
-    if (broadcast.user_id !== userId) {
+    const sameWorkspace = workspaceId && broadcast.workspace_id && String(broadcast.workspace_id) === String(workspaceId);
+    if (!sameWorkspace && broadcast.user_id !== userId) {
       return res.status(403).json({ success: false, error: 'Unauthorized to delete this broadcast' });
     }
 
@@ -1138,7 +1179,7 @@ router.delete('/broadcasts/:id', authenticateUser, async (req, res) => {
       try {
         const { default: googleOAuth } = await import('../services/googleOAuth.js');
         const { deleteFromYouTube } = await import('../services/youtube.js');
-        const ytAccessToken = await googleOAuth.getValidAccessToken(userId);
+        const ytAccessToken = await googleOAuth.getValidAccessToken(userId, null, workspaceId);
         if (ytAccessToken) {
           const ytResult = await deleteFromYouTube(ytVideoId, ytAccessToken);
           platformResults.youtube = ytResult;
@@ -1154,12 +1195,13 @@ router.delete('/broadcasts/:id', authenticateUser, async (req, res) => {
     if (deleteFromPlatform && bskyResult?.did && bskyResult?.rkey) {
       try {
         const { deleteBlueskyPost } = await import('../services/bluesky.js');
-        const { data: bskyTokenRow } = await supabase
+        let bskyQuery = supabase
           .from('social_tokens')
           .select('access_token')
-          .eq('user_id', userId)
           .eq('provider', 'bluesky')
-          .maybeSingle();
+          .limit(1);
+        bskyQuery = workspaceId ? bskyQuery.eq('workspace_id', workspaceId) : bskyQuery.eq('user_id', userId);
+        const { data: bskyTokenRow } = await bskyQuery.maybeSingle();
         if (bskyTokenRow?.access_token) {
           await deleteBlueskyPost(bskyTokenRow.access_token, bskyResult.did, bskyResult.rkey);
           platformResults.bluesky = { success: true };

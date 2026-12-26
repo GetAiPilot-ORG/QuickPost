@@ -165,7 +165,8 @@ export default function ConnectedPlatformsPanel({
         setShowFacebookModal(true);
         return;
       }
-      window.location.href = `/api/auth/${platform.id}?token=${token}`;
+      const wsId = localStorage.getItem("qp_active_workspace_id");
+      window.location.href = `/api/auth/${platform.id}?token=${token}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ""}`;
       return;
     }
     await alert(
@@ -410,8 +411,9 @@ export default function ConnectedPlatformsPanel({
           onProceed={() => {
             setShowFacebookModal(false);
             const token = localStorage.getItem("quickpost_token");
+            const wsId = localStorage.getItem("qp_active_workspace_id");
             const apiUrl = import.meta.env.VITE_API_URL || "";
-            if (token) window.location.href = `${apiUrl}/api/auth/facebook?token=${token}`;
+            if (token) window.location.href = `${apiUrl}/api/auth/facebook?token=${token}${wsId ? `&workspaceId=${encodeURIComponent(wsId)}` : ""}`;
           }}
         />
       )}

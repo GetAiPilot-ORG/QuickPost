@@ -374,9 +374,16 @@ function PlatformCustomization({
                     className="w-full px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-sm placeholder:text-gray-400 transition-all"
                     maxLength={100}
                   />
-                  <p className="text-[10px] text-gray-400 mt-1.5 font-medium">
-                    {(platformData.youtube?.title || "").length}/100 characters
-                  </p>
+                  <div className="flex items-center justify-between mt-1.5">
+                    <p className="text-[10px] text-gray-400 font-medium">
+                      {(platformData.youtube?.title || "").length}/100 characters
+                    </p>
+                    {/[<>]/.test(platformData.youtube?.title || "") && (
+                      <p className="text-[11px] text-red-600 font-semibold">
+                        YouTube titles cannot contain &lt; or &gt; characters.
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div>
@@ -412,9 +419,16 @@ function PlatformCustomization({
                     rows={4}
                     maxLength={5000}
                   />
-                  <p className="text-[10px] text-gray-400 mt-1.5 font-medium">
-                    {(platformData.youtube?.description || "").length}/5000 characters
-                  </p>
+                  <div className="flex items-center justify-between mt-1.5">
+                    <p className="text-[10px] text-gray-400 font-medium">
+                      {(platformData.youtube?.description || "").length}/5000 characters
+                    </p>
+                    {/[<>]/.test(platformData.youtube?.description || "") && (
+                      <p className="text-[11px] text-red-600 font-semibold">
+                        YouTube descriptions cannot contain &lt; or &gt; characters.
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div>

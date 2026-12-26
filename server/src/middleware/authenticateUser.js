@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import jwt from 'jsonwebtoken';
 import { createOrUpdateUser } from '../services/supabase.js';
+import { resolveWorkspaceContext } from '../services/workspaces.js';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -419,6 +420,19 @@ export async function authenticateUser(req, res, next) {
 
     userInfo.id = userInfo.authUserId || userInfo.userId || user.id;
 
+    const requestedWorkspaceId =
+      req.headers['x-workspace-id'] || req.query?.workspaceId || null;
+    const workspaceContext = await resolveWorkspaceContext(
+      userInfo,
+      requestedWorkspaceId
+    );
+    userInfo.workspaceId = workspaceContext.workspace?.id || null;
+    userInfo.workspaceRole = workspaceContext.membership?.role || 'admin';
+    userInfo.workspaceOwnerId =
+      workspaceContext.workspace?.owner_user_id || userInfo.userId;
+    userInfo.capabilities = workspaceContext.capabilities;
+
+    req.workspace = workspaceContext;
     req.user = userInfo;
     req.token = token;
     next();

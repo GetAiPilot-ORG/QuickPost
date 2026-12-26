@@ -13,10 +13,14 @@ function deny(res, code, message, details = {}) {
   });
 }
 
+function resolveEntitlementOwnerId(req) {
+  return req.user?.workspaceOwnerId || req.user?.authUserId || req.user?.userId;
+}
+
 export function requireFeature(feature) {
   return async (req, res, next) => {
     try {
-      const entitlementUserId = req.user.authUserId || req.user.userId;
+      const entitlementUserId = resolveEntitlementOwnerId(req);
       const entitlements = await getEntitlements(entitlementUserId);
       if (!entitlements.features[feature]) {
         return deny(res, 'FEATURE_NOT_INCLUDED', `${feature} is not included in your plan`, {
@@ -35,7 +39,7 @@ export function requireFeature(feature) {
 export function reserveUsage(metric, { amount = 1, cadence = 'month' } = {}) {
   return async (req, res, next) => {
     try {
-      const entitlementUserId = req.user.authUserId || req.user.userId;
+      const entitlementUserId = resolveEntitlementOwnerId(req);
       const result = await consumeUsage(entitlementUserId, metric, amount, cadence);
       if (!result.allowed) {
         return deny(res, 'PLAN_LIMIT_REACHED', `Your ${metric} limit has been reached`, {
@@ -58,8 +62,8 @@ export function requireResourceCapacity(metric, table, filters = {}) {
   return async (req, res, next) => {
     try {
       const [entitlements, used] = await Promise.all([
-        getEntitlements(req.user.authUserId || req.user.userId),
-        countUserResource(req.user.userId, table, filters),
+        getEntitlements(resolveEntitlementOwnerId(req)),
+        countUserResource(req.user.workspaceOwnerId || req.user.userId, table, filters),
       ]);
       const limit = entitlements.limits[metric];
       if (!Number.isFinite(limit) || used >= limit) {
