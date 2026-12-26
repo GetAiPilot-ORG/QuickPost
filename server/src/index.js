@@ -39,6 +39,7 @@ import { processInstagramWebhook } from './services/instapilot.js';
 import { persistInstagramWebhookToUnifiedInbox } from './services/unifiedInboxWebhook.js';
 import { sseClients, broadcastRefresh } from './services/sse.js';
 import { syncAutoDMMessageToInbox } from './services/inboxSyncWorker.js';
+import { authenticateUser } from './middleware/authenticateUser.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -132,7 +133,10 @@ app.get('/api/instapilot/stream', (req, res) => {
 });
 
 // Dev-only Multi-Service Redis Visualizer Dashboard
-app.get('/redis', async (req, res) => {
+app.get('/redis', authenticateUser, async (req, res) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(404).send('Not found');
+  }
   try {
     const IORedis = (await import('ioredis')).default;
     const redis = new IORedis(process.env.REDIS_URL || 'redis://localhost:6379', { maxRetriesPerRequest: 1 });
